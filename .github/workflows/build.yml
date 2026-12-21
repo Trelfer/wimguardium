@@ -70,6 +70,15 @@ jobs:
             done
             perl -c /src/wimguardium/wimguardium-proxydhcp'
 
+      # The first-logon stage runs on Windows; the runner's PowerShell parses it here.
+      - name: PowerShell syntax
+        shell: pwsh
+        run: |
+          $errs = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD/wimguardium/software/wimguardium-software.ps1", [ref]$null, [ref]$errs)
+          $errs | ForEach-Object { "::error::line $($_.Extent.StartLineNumber): $($_.Message)" }
+          if ($errs) { exit 1 }
+
       - name: Shared library
         run: docker run --rm --entrypoint bash -v "$PWD:/src:ro" wimguardium:ci /src/test/lib/run.sh
 

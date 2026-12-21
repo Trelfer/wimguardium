@@ -2,16 +2,16 @@
 wimguardium-software.ps1 -- first-logon software stage for unattended Windows builds served by
 WIMguardium: drivers, runtimes, your own software, then your provisioning packages.
 
-Runs once, from the answer file's FirstLogon commands (WIMguardium inserts the call
-ahead of the answer file's own first-logon commands, so it finishes before them, the
-final restart included). It never fails the build and never restarts the machine: every step
-logs and moves on. Everything is installed for all users.
+Runs from the answer file's FirstLogon commands (WIMguardium inserts the call ahead of the
+answer file's own first-logon commands, so it finishes before them, the final restart
+included). It never fails the build and never restarts the machine: every step logs and moves
+on. Everything is installed for all users. Its last step registers a startup task that runs
+the update rounds (-Updates) from the build's final restart on.
 
-  (always)            1. every applicable driver Windows Update offers (the baseline)
-  -Oem business       2. the OEM's business update tool where the model supports it, run
-                         unattended: Dell Command Update, HP Image Assistant, Lenovo updates
-                         (LSUClient, plus Lenovo System Update on Think models); otherwise the
-                         model's OEM driver pack if one exists
+  -Oem business       1. the model's OEM driver pack, if the manufacturer publishes one
+                      2. the OEM's business update tool where it supports the model: Dell
+                         Command Update, HP Image Assistant, Lenovo updates (LSUClient, plus
+                         Lenovo System Update on Think models). The update rounds run it.
   -Oem all            3. as business, plus the OEM's consumer tool (wimguardium-software.json) where
                          no business tool supports the model. Most consumer tools cannot run
                          updates unattended, so they are installed for the user to run.
@@ -27,10 +27,21 @@ logs and moves on. Everything is installed for all users.
   -Runtimes none         no runtimes
   -Software           6. your software: C:\Windows\Setup\Software\software.txt (winget, Store
                          and download lines) and any installers dropped next to it
-  -Provisioning      7. your provisioning packages: C:\Windows\Setup\Provisioning\*.ppkg, the
+  (always)            7. winget upgrade --all
+                      8. the Windows license: activation, and a notice at every sign-in while
+                         Windows isn't activated (e.g. Pro on a device sold with Home)
+                      9. the startup task for the update rounds
+  -Provisioning      10. your provisioning packages: C:\Windows\Setup\Provisioning\*.ppkg, the
                          Entra enrollment package first (then the join is confirmed), the rest
                          in name order; each is deleted once applied (they carry tokens or keys)
   -Include NAME       install these wimguardium-software.json entries whatever the hardware (testing)
+
+Run by the startup and sign-in tasks it registers, not by hand:
+  -Updates            one update round (SYSTEM, at startup): the OEM's business tool, then
+                      everything Microsoft Update offers, optional updates included; restarts for
+                      the next round while nobody is signed in, and removes its task when done
+  -License            checks the license again (SYSTEM, at startup); removes the notice once activated
+  -Notice             re-shows Windows' own activation notification (SYSTEM, at every sign-in)
 
 Built on other projects, downloaded at run time and not part of this one:
   OSD module (OSDCloud), David Segura / Recast Software, GPL-3.0  https://github.com/OSDeploy/OSD
@@ -38,7 +49,7 @@ Built on other projects, downloaded at run time and not part of this one:
   Get-MSStoreInstaller (Store download links), HJA, MIT           https://www.powershellgallery.com/packages/Get-MSStoreInstaller
 Support checks follow OEMScout (consigcody94, MIT, https://github.com/consigcody94/OEMScout).
 
-Log: C:\ProgramData\Build\Software.log
+Logs: C:\ProgramData\Build\Software.log, Updates.log, License.log
 #>
 [CmdletBinding()]
 param(
@@ -47,23 +58,43 @@ param(
     [ValidateSet('none', 'supported', 'all')][string]$Runtimes = 'supported',
     [switch]$Software,
     [switch]$Provisioning,
-    [string[]]$Include = @()
+    [string[]]$Include = @(),
+    [switch]$Updates,
+    [switch]$License,
+    [switch]$Notice
 )
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
+# ---------------------------------------------------------------- Windows license
+# The active Windows license, and the edition the firmware's built-in key is for ("Core" is
+# Home): Pro installed on a device bought with Home has no license until it's given one.
+function Get-WindowsLicense {
+    $p = @(Get-CimInstance -ClassName SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' and PartialProductKey is not null" -ErrorAction SilentlyContinue)
+    $oem = "$((Get-CimInstance -ClassName SoftwareLicensingService -ErrorAction SilentlyContinue).OA3xOriginalProductKeyDescription)"
+    $edition = "$((Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').EditionID)"
+    [pscustomobject]@{
+        Known        = $p.Count -gt 0
+        Activated    = [bool]($p | Where-Object { $_.LicenseStatus -eq 1 })
+        Edition      = $edition
+        Firmware     = $oem
+        HomeFirmware = $oem -match '\bCore' -and $edition -notmatch '^Core'
+    }
+}
 $LogDir = 'C:\ProgramData\Build'
-$Work = Join-Path $env:windir 'Temp\wimguardium-software'
+$Mode = if ($Updates) { 'Updates' } elseif ($License -or $Notice) { 'License' } else { 'Software' }
+# Each mode has its own log and work folder: the startup tasks run side by side.
+$Work = Join-Path $env:windir "Temp\wimguardium-$($Mode.ToLower())"
 $SoftDir = Join-Path $env:windir 'Setup\Software'
 $ProvDir = Join-Path $env:windir 'Setup\Provisioning'
 New-Item -Path $LogDir, $Work -ItemType Directory -Force | Out-Null
-Start-Transcript -Path (Join-Path $LogDir 'Software.log') -Append | Out-Null
+Start-Transcript -Path (Join-Path $LogDir "$Mode.log") -Append | Out-Null
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 function Step([string]$Message) { Write-Host "[$(Get-Date -Format HH:mm:ss)] $Message" -ForegroundColor Cyan }
-function Done {
+function Done([string]$Message = 'Software stage finished.') {
     Remove-Item -Path $Work -Recurse -Force -ErrorAction SilentlyContinue
-    Step 'Software stage finished.'; Stop-Transcript | Out-Null; exit 0
+    Step $Message; Stop-Transcript | Out-Null; exit 0
 }
 
 # Define one function from a script file in the global scope, without running the rest
@@ -89,7 +120,11 @@ function Import-OsdFunction([string]$Name) {
 function Get-File([string]$Url, [string]$OutFile, [string]$Referer) {
     $h = @{ 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
     if ($Referer) { $h['Referer'] = $Referer }
-    Invoke-WebRequest -Uri $Url -OutFile $OutFile -Headers $h -UseBasicParsing -TimeoutSec 900 -ErrorAction Stop
+    # Servers have bad moments (a 503 from Microsoft's Office CDN in testing): 3 tries.
+    for ($t = 1; ; $t++) {
+        try { Invoke-WebRequest -Uri $Url -OutFile $OutFile -Headers $h -UseBasicParsing -TimeoutSec 900 -ErrorAction Stop; return }
+        catch { if ($t -ge 3) { throw }; Step "  $($_.Exception.Message) Trying again ($($t + 1) of 3)"; Start-Sleep -Seconds 30 }
+    }
 }
 # Download that continues a partial file (HTTP Range) instead of starting over. Throws when
 # the server refuses (e.g. 403 from an expired link) or the transfer stops short.
@@ -680,6 +715,320 @@ function Install-ProvisioningPackages {
     Remove-Item -LiteralPath $ProvDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# ---------------------------------------------------------------- after the build: startup tasks
+$UpdateTask = 'WIMguardium updates'
+$LicenseTask = 'WIMguardium license check'
+$NoticeTask = 'WIMguardium license notice'
+$RearmTask = 'WIMguardium license rearm'
+$UpdateKey = 'HKLM:\SOFTWARE\WIMguardium\Updates'
+$MaxRounds = 6
+# A scheduled task that runs this script with $Switches. It stays in C:\Windows\Setup\Scripts,
+# where only administrators can change it.
+function Register-StageTask([string]$Name, [string]$Switches, $Trigger, $Principal, [int]$Hours = 1) {
+    $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours $Hours)
+    # conhost --headless: no console window flashes up for the person signing in.
+    $act = New-ScheduledTaskAction -Execute "$env:windir\System32\conhost.exe" -Argument "--headless `"$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $Switches"
+    Register-ScheduledTask -TaskName $Name -Action $act -Trigger $Trigger -Principal $Principal -Settings $set -Force -ErrorAction Stop | Out-Null
+}
+# Every power-on. "At startup" alone misses most: with Fast Startup, shutting down hibernates
+# Windows, and turning the device on resumes it. The kernel logs its event 27 (boot type) either
+# way; a second start while the task runs is ignored.
+function Get-StartupTrigger {
+    $t = New-ScheduledTaskTrigger -AtStartup; $t.Delay = 'PT1M'; $t
+    $e = New-CimInstance -CimClass (Get-CimClass -Namespace 'Root/Microsoft/Windows/TaskScheduler' -ClassName 'MSFT_TaskEventTrigger') -ClientOnly
+    $e.Enabled = $true; $e.Delay = 'PT1M'
+    $e.Subscription = '<QueryList><Query Id="0" Path="System"><Select Path="System">*[System[Provider[@Name=''Microsoft-Windows-Kernel-Boot''] and EventID=27]]</Select></Query></QueryList>'
+    $e
+}
+function Get-SystemPrincipal { New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest }
+
+# Activates Windows if it isn't. Returns whether it is now.
+function Confirm-WindowsLicense {
+    $lic = Get-WindowsLicense
+    if (-not $lic.Activated) {
+        Step 'Windows license: not activated yet; asking Microsoft'
+        & "$env:windir\System32\cscript.exe" //nologo "$env:windir\System32\slmgr.vbs" /ato | Where-Object { $_ } | Out-Host
+        $lic = Get-WindowsLicense
+    }
+    if ($lic.Activated) { Step "Windows license: activated ($($lic.Edition))"; return $true }
+    Step "WARNING: Windows license: NOT ACTIVATED ($($lic.Edition) installed; built-in license: $(if ($lic.Firmware) { $lic.Firmware } else { 'none' }))"
+    if ($lic.HomeFirmware) { Step 'WARNING:   this device was sold with Windows Home; it needs a Windows Pro license' }
+    return $false
+}
+# Windows' own activation notification. The kernel publishes a licence-state signal
+# (WNF_OLIC_OS_LICENSE_NON_GENUINE) after ~2.5 h of unactivated uptime; the Client Licensing
+# service (ClipSVC) subscribes, runs Windows' own Activation Troubleshooter, and posts the
+# native "Activation needed" toast. We publish the same signal so the notice appears at sign-in
+# instead of hours later. ClipSVC runs the troubleshooter only once, then sets a throttle value
+# in its registry key; Clear-LicenseThrottle resets it so Windows will show the notice again.
+$WnfOsLicenceNonGenuine = [uint64]0x028f0222a3bc6875
+$ClipSvcKey = 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ClipSVC'
+
+# ClipSVC's throttle value (ThrottleClipSVC) is writable only by ClipSVC's own service account
+# and by TrustedInstaller, which owns the key. A task whose principal is the TrustedInstaller
+# service runs with a token the key's permissions already allow, so it can reset the value
+# without any change to the key's owner or permissions. (schtasks.exe, not the ScheduledTasks
+# cmdlets: it sets a service-account principal without a password, which the cmdlets do not.)
+function Clear-LicenseThrottle {
+    $cmd = Join-Path $env:windir 'Temp\wg-rearm.cmd'
+    Set-Content -Path $cmd -Value "reg add `"$ClipSvcKey`" /v ThrottleClipSVC /t REG_DWORD /d 0 /f" -Encoding Ascii
+    try {
+        & "$env:windir\System32\schtasks.exe" /Create /TN $RearmTask /TR $cmd /SC ONCE /ST 23:59 /RU 'NT SERVICE\TrustedInstaller' /RL HIGHEST /F 2>&1 | Out-Null
+        & "$env:windir\System32\schtasks.exe" /Run /TN $RearmTask 2>&1 | Out-Null
+        for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 500; if ((Get-ScheduledTask -TaskName $RearmTask -ErrorAction SilentlyContinue).State -ne 'Running') { break } }
+    }
+    finally {
+        & "$env:windir\System32\schtasks.exe" /Delete /TN $RearmTask /F 2>&1 | Out-Null
+        Remove-Item -Path $cmd -Force -ErrorAction SilentlyContinue
+    }
+}
+# Publishes the licence-state signal. Only SYSTEM may publish it, so this runs in the SYSTEM task.
+# Returns the NTSTATUS (0 = success).
+function Send-LicenseNotification {
+    if (-not ([Management.Automation.PSTypeName]'WIMg.Wnf').Type) {
+        Add-Type -Namespace WIMg -Name Wnf -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtUpdateWnfStateData(ref ulong name, System.IntPtr buffer, int length, System.IntPtr typeId, System.IntPtr scope, int matchingChangeStamp, int checkStamp);'
+    }
+    $n = $WnfOsLicenceNonGenuine
+    return [WIMg.Wnf]::NtUpdateWnfStateData([ref]$n, [IntPtr]::Zero, 0, [IntPtr]::Zero, [IntPtr]::Zero, 0, 0)
+}
+# Re-arms and triggers Windows' own notification, then records what its troubleshooter decided.
+function Show-NativeLicenseNotice {
+    Step "Windows license: not activated; showing Windows' own activation notification"
+    try {
+        Clear-LicenseThrottle
+        $hr = Send-LicenseNotification
+        Step ('  licence signal published (status 0x{0:X8})' -f $hr)
+        Start-Sleep -Seconds 8
+        $ev = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Client-Licensing-Platform/Admin'; Id = 176; StartTime = (Get-Date).AddMinutes(-2) } -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($ev) { Step "  Windows troubleshooter: $(($ev.Message -replace '\s+', ' ').Trim())" }
+        else { Step '  Windows troubleshooter has not logged a result yet' }
+    }
+    catch { Step "  the activation notification could not be shown: $($_.Exception.Message)" }
+}
+function Register-LicenseNotice {
+    try {
+        Register-StageTask $LicenseTask '-License' (Get-StartupTrigger) (Get-SystemPrincipal)
+        $t = New-ScheduledTaskTrigger -AtLogOn; $t.Delay = 'PT30S'
+        Register-StageTask $NoticeTask '-Notice' $t (Get-SystemPrincipal)
+        Step '  Windows'' activation notice is shown at every sign-in until it is activated'
+    }
+    catch { Step "  the sign-in notice could not be set up: $($_.Exception.Message)" }
+}
+
+function Test-SignedIn { [bool](Get-Process -Name explorer -ErrorAction SilentlyContinue) -or [bool](Get-CimInstance -ClassName Win32_ComputerSystem).UserName }
+# Waits (at most 30 minutes) for installs by others to end before a restart: Windows Installer,
+# and apps Intune is installing.
+function Wait-OtherInstalls {
+    $until = (Get-Date).AddMinutes(30); $said = $false
+    while ((Get-Date) -lt $until) {
+        $busy = $null
+        try {
+            $m = [Threading.Mutex]::OpenExisting('Global\_MSIExecute')
+            try { if ($m.WaitOne(0)) { $m.ReleaseMutex() } else { $busy = 'Windows Installer' } } catch [Threading.AbandonedMutexException] { $m.ReleaseMutex() } finally { $m.Dispose() }
+        }
+        catch [Threading.WaitHandleCannotBeOpenedException] { }
+        catch { $busy = 'Windows Installer' }
+        $procs = @(Get-CimInstance -ClassName Win32_Process)
+        $ime = @($procs | Where-Object { $_.Name -eq 'Microsoft.Management.Services.IntuneWindowsAgent.exe' } | ForEach-Object ProcessId)
+        if ($ime -and ($procs | Where-Object { $_.ParentProcessId -in $ime -and $_.Name -ne 'conhost.exe' })) { $busy = 'Intune' }
+        if (-not $busy) { return }
+        if (-not $said) { Step "Waiting for an install by $busy to end before restarting"; $said = $true }
+        Start-Sleep -Seconds 20
+    }
+}
+
+# ---------------------------------------------------------------- Windows Update
+# Everything Microsoft Update offers: updates, drivers, and the optional ones (optional drivers
+# and preview updates). Not feature updates: the build already installs the current release.
+# One at a time, so one that fails doesn't take others with it and the log shows each result.
+# Repeats until nothing new is offered. Records in $State; returns $true when a restart is needed.
+$MicrosoftUpdate = '7971f918-a847-4430-9279-4a52d1efe18d'
+$FeatureUpdates = '3689bdc8-b205-4af4-8d4a-a63924c5e9d5'
+function Install-WindowsUpdates($State) {
+    $restart = $false; $tried = @{}
+    $session = New-Object -ComObject Microsoft.Update.Session
+    $session.ClientApplicationID = 'WIMguardium'
+    $searcher = $session.CreateUpdateSearcher()
+    try {
+        [void](New-Object -ComObject Microsoft.Update.ServiceManager).AddService2($MicrosoftUpdate, 7, '')
+        $searcher.ServerSelection = 3; $searcher.ServiceID = $MicrosoftUpdate
+    }
+    catch { Step "Windows Update: Microsoft Update not available ($($_.Exception.Message)); using the default service" }
+    for ($pass = 1; $pass -le 5; $pass++) {
+        $found = $null
+        for ($try = 1; $try -le 3 -and -not $found; $try++) {
+            try { $found = $searcher.Search("(IsInstalled=0 and IsHidden=0 and DeploymentAction='Installation') or (IsInstalled=0 and IsHidden=0 and DeploymentAction='OptionalInstallation')") }
+            catch { Step "Windows Update: search failed ($($_.Exception.Message.Trim())), try $try of 3"; Start-Sleep -Seconds 60 }
+        }
+        if (-not $found) { $State.Failed += 'search'; break }
+        $todo = @($found.Updates | Where-Object {
+                $id = "$($_.Identity.UpdateID).$($_.Identity.RevisionNumber)"
+                -not $tried[$id] -and $id -notin $State.Installed -and -not $_.InstallationBehavior.CanRequestUserInput -and
+                -not @($_.Categories | Where-Object { $_.CategoryID -eq $FeatureUpdates })
+            })
+        Step "Windows Update: $($todo.Count) update(s) to install"
+        if (-not $todo) { break }
+        $n = 0
+        foreach ($u in $todo) {
+            $n++; $id = "$($u.Identity.UpdateID).$($u.Identity.RevisionNumber)"; $tried[$id] = $true
+            try {
+                if (-not $u.EulaAccepted) { $u.AcceptEula() }
+                $one = New-Object -ComObject Microsoft.Update.UpdateColl; [void]$one.Add($u)
+                if (-not $u.IsDownloaded) { $d = $session.CreateUpdateDownloader(); $d.Updates = $one; [void]$d.Download() }
+                $i = $session.CreateUpdateInstaller(); $i.Updates = $one
+                $r = $i.Install(); $one1 = $r.GetUpdateResult(0)
+                $ok = $one1.ResultCode -in 2, 3
+                if ($r.RebootRequired) { $restart = $true }
+                $res = if ($ok) { "installed$(if ($r.RebootRequired) { ', restart needed' })" } else { 'FAILED 0x{0:X8}' -f $one1.HResult }
+            }
+            catch { $ok = $false; $res = "FAILED $($_.Exception.Message.Trim())" }
+            if ($ok) { $State.Installed += $id } else { $State.Failed += $id }
+            Step "  [$n/$($todo.Count)] $($u.Title): $res"
+        }
+    }
+    try { if ((New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired) { $restart = $true } } catch { }
+    return $restart
+}
+
+# ---------------------------------------------------------------- the manufacturer's updates
+# BIOS and firmware can change after Intune turned BitLocker on: pause it until the next start,
+# or the device asks for its recovery key. (Dell Command Update does this itself.)
+function Suspend-BitLockerOnce {
+    try {
+        if ((Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop).ProtectionStatus -eq 'On') {
+            Suspend-BitLocker -MountPoint $env:SystemDrive -RebootCount 1 -ErrorAction Stop | Out-Null
+            Step '  BitLocker paused until the next start'
+        }
+    }
+    catch { Step "  BitLocker state not changed: $($_.Exception.Message)" }
+}
+# Runs the manufacturer's tool unattended. Records in $State; returns $true when a restart is needed.
+function Update-FromOem($State) {
+    $restart = $false
+    switch -Regex ($Make) {
+        '^(Dell|Alienware)' {
+            $dcu = Get-ChildItem -Path "$env:ProgramFiles\Dell\CommandUpdate\dcu-cli.exe", "${env:ProgramFiles(x86)}\Dell\CommandUpdate\dcu-cli.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $dcu) { Step 'Dell: Dell Command Update is not on this device'; break }
+            & $dcu.FullName /configure -userConsent=disable -silent | Out-Null   # no usage data to Dell
+            Step 'Dell Command Update: drivers, BIOS, firmware'
+            # No -outputLog: the tool refuses folders under C:\ProgramData (exit code 107).
+            $out = Join-Path $Work 'dcu.txt'
+            $p = Start-Process -FilePath $dcu.FullName -ArgumentList '/applyUpdates', '-silent', '-reboot=disable', '-autoSuspendBitLocker=enable' -NoNewWindow -PassThru -RedirectStandardOutput $out
+            $null = $p.Handle
+            if (-not $p.WaitForExit(120 * 60000)) {
+                & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null
+                Step '  still running after 2 hours; stopped it'; $State.Failed += 'dell'; break
+            }
+            Get-Content -Path $out -ErrorAction SilentlyContinue | Where-Object { $_.Trim() } | ForEach-Object { Step "  $_" }
+            $code = $p.ExitCode
+            $why = @{ 0 = 'done'; 1 = 'done, restart needed'; 5 = 'restart pending from an earlier step'; 7 = 'model not supported'
+                      8 = 'model not supported'; 107 = 'an option was refused'; 500 = 'no updates needed' }[$code]
+            Step "  Dell Command Update exit code $code$(if ($why) { " ($why)" }); its own logs: C:\ProgramData\Dell\UpdateService\Log"
+            if ($code -in 1, 5) { $restart = $true } elseif ($code -notin 0, 7, 8, 500) { $State.Failed += "dell $code" }
+        }
+        '^(HP|Hewlett)' {
+            try { Import-Module -Name OSD -Force -ErrorAction Stop } catch { Step "HP: OSD module not available ($($_.Exception.Message))"; break }
+            if (-not (Test-HPIASupport)) { Step 'HP: HP Image Assistant does not support this model'; break }
+            Step 'HP Image Assistant: drivers, BIOS, firmware'
+            Suspend-BitLockerOnce
+            $out = @(Invoke-HPIA -Operation Analyze -Category Drivers, BIOS, Firmware -Selection All -Action Install -SilentMode -NoninteractiveMode 6>&1 | ForEach-Object { "$_" })
+            $out | Where-Object { $_ } | ForEach-Object { Step "  $_" }
+            if ($out -match 'Exit 3010') { $restart = $true } elseif ($out -match 'Exit 3020|Expecting 0|Failed to run') { $State.Failed += 'hp' }
+        }
+        '^LENOVO' {
+            try { Import-Module -Name LSUClient -Force -ErrorAction Stop } catch { Step 'Lenovo: no update catalog for this model'; break }
+            $pkgDir = Join-Path $Work 'lenovo'
+            $u = @(Get-LSUpdate | Where-Object { $_.Installer.Unattended -and "lenovo $($_.ID)" -notin $State.Installed })
+            Step "Lenovo (LSUClient): $($u.Count) unattended update(s): $(($u | ForEach-Object Title) -join '; ')"
+            if (-not $u) { break }
+            Suspend-BitLockerOnce
+            $u | Save-LSUpdate -Path $pkgDir
+            foreach ($x in $u) {
+                $r = $x | Install-LSUpdate -Path $pkgDir
+                Step "  $($x.Title): $(if ($r.Success) { 'installed' } else { "FAILED ($($r.FailureReason))" }), pending: $($r.PendingAction)"
+                if ($r.Success) { $State.Installed += "lenovo $($x.ID)" } else { $State.Failed += "lenovo $($x.ID)" }
+                if ($r.PendingAction -and "$($r.PendingAction)" -ne 'NONE') { $restart = $true }
+            }
+        }
+    }
+    return $restart
+}
+
+function Show-ProblemDevices {
+    $problems = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'OK' })
+    if ($problems) {
+        Step "Devices still without a working driver: $($problems.Count)"
+        $problems | Format-Table -AutoSize Class, FriendlyName, Status, InstanceId | Out-Host
+    }
+    else { Step 'Every present device has a working driver' }
+}
+
+# One update round, at a startup after the build: the manufacturer's tool, then Windows Update.
+# It restarts for the next round when something needs a restart or failed for the first time,
+# and only while nobody is signed in; otherwise the next startup continues. Ends when nothing
+# is left, when the same updates fail twice in a row, or after $MaxRounds.
+function Invoke-UpdateRound {
+    $key = Get-ItemProperty -Path $UpdateKey -ErrorAction SilentlyContinue
+    $round = [int]$key.Round
+    $State = @{ Installed = @($key.Installed | Where-Object { $_ }); Failed = @() }
+    $before = @($key.Failed | Where-Object { $_ })
+    if ($round -lt $MaxRounds) {
+        if (-not (Wait-Online)) { Step 'No internet connection; the next startup tries again'; return }
+        $round++
+        Step "Update round $round of at most $MaxRounds"
+        New-Item -Path $UpdateKey -Force | Out-Null
+        Set-ItemProperty -Path $UpdateKey -Name Round -Value $round -Type DWord
+        Set-ItemProperty -Path $UpdateKey -Name Installed -Value ([string[]]$State.Installed) -Type MultiString
+        $restart = $false
+        if ($Oem -ne 'none') {
+            try { if (@(Update-FromOem $State)[-1]) { $restart = $true } }
+            catch { Step "Manufacturer's updates failed: $($_.Exception.Message)"; $State.Failed += 'oem' }
+        }
+        try { if (@(Install-WindowsUpdates $State)[-1]) { $restart = $true } }
+        catch { Step "Windows Update failed: $($_.Exception.Message)"; $State.Failed += 'windows update' }
+        $failed = @($State.Failed | Sort-Object -Unique)
+        Set-ItemProperty -Path $UpdateKey -Name Installed -Value ([string[]]$State.Installed) -Type MultiString
+        Set-ItemProperty -Path $UpdateKey -Name Failed -Value ([string[]]$failed) -Type MultiString
+        if ($failed -and ($failed -join '|') -ne ($before -join '|')) { Step "$($failed.Count) failed; a restart and another try often fix that"; $restart = $true }
+        if ($restart) {
+            Wait-OtherInstalls
+            if (Test-SignedIn) { Step 'Someone is signed in, so no restart: the next startup continues'; return }
+            Step 'Nobody is signed in: restarting to continue'
+            & "$env:windir\System32\shutdown.exe" /r /t 5 /d p:2:17
+            return
+        }
+        if ($failed) { Step "$($failed.Count) update(s) failed twice; leaving them to Windows Update" }
+    }
+    else { Step "Stopping after $MaxRounds rounds; Windows Update carries on from here" }
+    # Store apps: the call device management uses to start the Store's own update check.
+    try {
+        $r = Get-CimInstance -Namespace 'root\cimv2\mdm\dmmap' -ClassName 'MDM_EnterpriseModernAppManagement_AppManagement01' -ErrorAction Stop |
+            Invoke-CimMethod -MethodName UpdateScanMethod -ErrorAction Stop
+        Step "Microsoft Store: app update check started (result $($r.ReturnValue))"
+    }
+    catch { Step "Microsoft Store: update check did not start ($($_.Exception.Message))" }
+    Show-ProblemDevices
+    Unregister-ScheduledTask -TaskName $UpdateTask -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-Item -Path 'HKLM:\SOFTWARE\WIMguardium' -Recurse -Force -ErrorAction SilentlyContinue
+    Step "Updates finished after $round round(s)"
+}
+
+# The stage's last steps, with or without internet.
+function Complete-Stage {
+    # 8. the Windows license
+    if (-not (Confirm-WindowsLicense)) { Register-LicenseNotice }
+    # 9. the update rounds, from the build's final restart on
+    try {
+        Remove-Item -Path $UpdateKey -Recurse -Force -ErrorAction SilentlyContinue
+        Register-StageTask $UpdateTask "-Updates -Oem $Oem" (Get-StartupTrigger) (Get-SystemPrincipal) -Hours 8
+        Step "Update rounds (Windows Update$(if ($Oem -ne 'none') { ", the manufacturer's updates" })): start with the next restart; log $LogDir\Updates.log"
+    }
+    catch { Step "The update rounds could not be set up: $($_.Exception.Message)" }
+    # 10. your provisioning packages: the hand-off to your management tools, last
+    if ($Provisioning) { Install-ProvisioningPackages }
+    Done
+}
+
 # ---------------------------------------------------------------- device facts
 $cs    = Get-CimInstance -ClassName Win32_ComputerSystem
 $csp   = Get-CimInstance -ClassName Win32_ComputerSystemProduct
@@ -704,28 +1053,49 @@ function Test-Match($m) {
     return $true
 }
 
+# Internet access (waits up to 5 minutes).
+function Wait-Online {
+    for ($i = 0; $i -lt 60; $i++) {
+        try { Invoke-WebRequest -Uri 'https://www.powershellgallery.com/' -UseBasicParsing -Method Head -TimeoutSec 10 | Out-Null; return $true }
+        catch { Start-Sleep -Seconds 5 }
+    }
+    return $false
+}
+
+# ---- the startup tasks' runs
+if ($Updates) { Invoke-UpdateRound; Done 'End of this run.' }
+if ($License) {
+    if (Confirm-WindowsLicense) { Unregister-ScheduledTask -TaskName $NoticeTask, $LicenseTask -Confirm:$false -ErrorAction SilentlyContinue }
+    Done 'License check finished.'
+}
+if ($Notice) {
+    $lic = Get-WindowsLicense
+    if (-not $lic.Known) { Done 'License notice: no Windows license on this device; nothing to show.' }
+    if ($lic.Activated) {
+        Unregister-ScheduledTask -TaskName $NoticeTask, $LicenseTask -Confirm:$false -ErrorAction SilentlyContinue
+        Done "Windows license: activated ($($lic.Edition)); notice removed."
+    }
+    Show-NativeLicenseNotice
+    Done 'License notice shown.'
+}
+
 Step 'Software stage (WIMguardium)'
 Step "Device: $Make | $($cs.Model) | $($csp.Version) | board $($board.Manufacturer) $($board.Product) | $(if ($isLaptop) { 'laptop' } else { 'desktop' })"
 $wpbt = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name DisableWpbtExecution -ErrorAction SilentlyContinue).DisableWpbtExecution
 Step "Software installs from firmware (WPBT): $(if ($wpbt -eq 1) { 'blocked' } else { 'allowed' })"
-Step "Settings: Windows Update OEM=$Oem$(if ($Chip) { ' chip vendors' }) runtimes=$Runtimes$(if ($Software) { ' your software' })$(if ($Include) { " include=$($Include -join ',')" })"
+Step "Settings: OEM=$Oem$(if ($Chip) { ' chip vendors' }) runtimes=$Runtimes$(if ($Software) { ' your software' })$(if ($Include) { " include=$($Include -join ',')" })"
 
 $tools = $null
 try { $tools = Get-Content -Path (Join-Path $PSScriptRoot 'wimguardium-software.json') -Raw -ErrorAction Stop | ConvertFrom-Json }
 catch { Step "Tool list wimguardium-software.json not readable ($($_.Exception.Message)); consumer and chip tools and fixed runtimes are skipped" }
 
-# ---- network (wait up to 5 minutes). Without it only installers already in the software
-# folder can run; Windows Update installs drivers later.
-$online = $false
-for ($i = 0; $i -lt 60; $i++) {
-    try { Invoke-WebRequest -Uri 'https://www.powershellgallery.com/' -UseBasicParsing -Method Head -TimeoutSec 10 | Out-Null; $online = $true; break }
-    catch { Start-Sleep -Seconds 5 }
-}
+# ---- network. Without it only installers already in the software folder can run; the update
+# rounds still follow once there is a connection.
+$online = Wait-Online
 if (-not $online) {
-    Step 'No internet connection: drivers, runtimes and downloads are skipped'
+    Step 'No internet connection: driver packs, runtimes and downloads are skipped'
     if ($Software) { Install-YourSoftware }
-    if ($Provisioning) { Install-ProvisioningPackages }
-    Done
+    Complete-Stage
 }
 
 # ---- PowerShell Gallery access, then the OSD module (latest release)
@@ -744,43 +1114,50 @@ try {
 }
 catch { Step "Could not install the OSD module ($($_.Exception.Message)); its steps are skipped" }
 
-# ---- 1. Windows Update: the baseline the vendor tools build on
-if ($osd) {
-    try { Step 'Windows Update: searching for drivers'; Start-WindowsUpdateDriver | Out-Host }
-    catch { Step "Windows Update driver step failed: $($_.Exception.Message)" }
+# ---- 1. the model's OEM driver pack, the manufacturer's full driver set (OSD's catalogs cover
+# these makes only). Dell, HP, Lenovo and Surface publish them mostly for business models.
+if ($Oem -ne 'none' -and $osd -and $Make -match '^(Dell|HP|Hewlett|LENOVO|Microsoft|Panasonic)') {
+    try {
+        $pack = Get-OSDCloudDriverPack
+        if ($pack) {
+            Step "OEM driver pack: $($pack.Name)"
+            $dir = 'C:\Drivers'
+            Save-MyDriverPack -DownloadPath $dir -Expand
+            # Surface packs are MSI files, which OSD downloads but does not unpack.
+            foreach ($m in @(Get-ChildItem -Path $dir -Filter '*.msi' -File)) {
+                [void](Invoke-Installer 'msiexec.exe' "/a `"$($m.FullName)`" /qn TARGETDIR=`"$dir\msi`"")
+            }
+            $infs = @(Get-ChildItem -Path $dir -Filter '*.inf' -Recurse -File)
+            if ($infs) {
+                Step "  installing the pack's $($infs.Count) drivers"
+                $res = @(pnputil.exe /add-driver "$dir\*.inf" /subdirs /install)
+                $res | Out-File -FilePath (Join-Path $LogDir 'DriverPack.log') -Encoding utf8
+                $res | Select-Object -Last 3 | Where-Object { $_ } | ForEach-Object { Step "  $_" }
+            }
+            else { Step '  the pack could not be downloaded or unpacked' }
+            Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        else { Step 'OEM driver pack: the manufacturer publishes none for this model' }
+    }
+    catch { Step "OEM driver pack step failed: $($_.Exception.Message)" }
 }
 
-# ---- 2. OEM business tools (each vendor's own support check first)
+# ---- 2. the OEM's business update tool (each vendor's own support check first). Installed
+# here; the update rounds after the build run it.
 $businessTool = $false     # a business update tool supports this model
 if ($Oem -ne 'none') {
-    $updated = $false      # drivers came from a vendor tool or catalog
     try {
         switch -Regex ($Make) {
             '^(Dell|Alienware)' {
                 if ($osd -and (Test-DCUSupport)) {
                     $businessTool = $true
                     Step 'Dell: Dell Command Update supports this model'
-                    if ((Install-Winget 'Dell.CommandUpdate.Universal') -or (Install-Winget 'Dell.CommandUpdate')) {
-                        $dcu = Get-ChildItem -Path "$env:ProgramFiles\Dell\CommandUpdate\dcu-cli.exe", "${env:ProgramFiles(x86)}\Dell\CommandUpdate\dcu-cli.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-                        if ($dcu) {
-                            & $dcu.FullName /configure -userConsent=disable -silent | Out-Null   # no usage data to Dell
-                            Step 'Dell Command Update: drivers, BIOS, firmware (no restart)'
-                            $p = Start-Process -FilePath $dcu.FullName -ArgumentList '/applyUpdates', '-reboot=disable', '-silent', "-outputLog=$LogDir\DellCommandUpdate.log" -Wait -PassThru
-                            $why = @{ 0 = 'done'; 1 = 'done, restart needed'; 5 = 'restart pending from an earlier step'; 7 = 'model not supported'; 500 = 'no updates needed' }[$p.ExitCode]
-                            Step "Dell Command Update exit code $($p.ExitCode)$(if ($why) { " ($why)" }); log $LogDir\DellCommandUpdate.log"
-                            $updated = $true
-                        }
-                    }
+                    [void]((Install-Winget 'Dell.CommandUpdate.Universal') -or (Install-Winget 'Dell.CommandUpdate'))
                 }
                 elseif ($osd) { Step 'Dell: Dell Command Update does not support this model' }
             }
             '^(HP|Hewlett)' {
-                if ($osd -and (Test-HPIASupport)) {
-                    $businessTool = $true
-                    Step 'HP: running HP Image Assistant (drivers, BIOS, firmware)'
-                    Invoke-HPIA -Operation Analyze -Category Drivers, BIOS, Firmware -Selection All -Action Install -SilentMode -NoninteractiveMode
-                    $updated = $true
-                }
+                if ($osd -and (Test-HPIASupport)) { $businessTool = $true; Step 'HP: HP Image Assistant supports this model' }
                 elseif ($osd) { Step 'HP: HP Image Assistant does not support this model' }
             }
             '^LENOVO' {
@@ -793,19 +1170,8 @@ if ($Oem -ne 'none') {
                 }
                 if ($cat) {
                     Step "Lenovo: update catalog found for machine type $mt; updates by LSUClient (jantari, MIT): https://github.com/jantari/LSUClient"
-                    try {
-                        Invoke-Gallery 'LSUClient module' { Install-Module -Name LSUClient -Force -Scope AllUsers -SkipPublisherCheck -ErrorAction Stop }
-                        Import-Module -Name LSUClient -Force -ErrorAction Stop
-                        $pkgDir = Join-Path $Work 'lenovo'
-                        $u = @(Get-LSUpdate | Where-Object { $_.Installer.Unattended })
-                        Step "LSUClient: $($u.Count) unattended update(s) apply: $(($u | ForEach-Object Title) -join '; ')"
-                        if ($u) {
-                            $u | Save-LSUpdate -Path $pkgDir
-                            $u | Install-LSUpdate -Path $pkgDir | Format-Table -AutoSize Title, Success, PendingAction | Out-Host
-                        }
-                        $updated = $true
-                    }
-                    catch { Step "LSUClient failed: $($_.Exception.Message)" }
+                    try { Invoke-Gallery 'LSUClient module' { Install-Module -Name LSUClient -Force -Scope AllUsers -SkipPublisherCheck -ErrorAction Stop } }
+                    catch { Step "LSUClient could not be installed: $($_.Exception.Message)" }
                     if ($csp.Version -match '^Think') {
                         $businessTool = $true
                         Step 'Lenovo: installing Lenovo System Update for later updates'
@@ -817,24 +1183,6 @@ if ($Oem -ne 'none') {
         }
     }
     catch { Step "OEM business tool step failed: $($_.Exception.Message)" }
-
-    # No vendor tool updated the device: the model's OEM driver pack (OSD's catalogs cover
-    # these makes only, and indexing them takes minutes, so other makes skip the lookup).
-    if (-not $updated -and $osd -and $Make -match '^(Dell|HP|Hewlett|LENOVO|Microsoft|Panasonic)') {
-        try {
-            $pack = Get-OSDCloudDriverPack
-            if ($pack) {
-                Step "OEM driver pack: $($pack.Name)"
-                $dir = 'C:\Drivers'
-                Save-MyDriverPack -DownloadPath $dir -Expand
-                Step 'Installing drivers from the pack'
-                pnputil.exe /add-driver "$dir\*.inf" /subdirs /install | Out-Host
-                Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
-            }
-            else { Step 'No OEM driver pack for this model' }
-        }
-        catch { Step "OEM driver pack step failed: $($_.Exception.Message)" }
-    }
 }
 
 # ---- 3. consumer tool, only where no business tool supports the model
@@ -864,14 +1212,20 @@ if ($Runtimes -ne 'none') { Install-Runtimes $Runtimes }
 # ---- 6. your software
 if ($Software) { Install-YourSoftware }
 
-# ---- what is still without a working driver
-$problems = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'OK' }
-if ($problems) {
-    Step "Devices still without a working driver: $(@($problems).Count)"
-    $problems | Format-Table -AutoSize Class, FriendlyName, Status, InstanceId | Out-Host
+# ---- 7. newer versions of everything winget knows, what came with Windows included. Office
+# keeps itself current; winget would reinstall it without your configuration, so it's held back.
+Step 'winget: upgrading everything it knows'
+[void](Invoke-Winget @('pin', 'add', '--id', 'Microsoft.Office', '--exact', '--blocking', '--accept-source-agreements', '--disable-interactivity'))
+try {
+    # Upgrading App Installer, winget's own package, cancels the run (E_ABORT): run again for the rest.
+    for ($t = 1; $t -le 3; $t++) {
+        $code = Invoke-Winget @('upgrade', '--all', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity') -Minutes 90
+        if ($null -ne $code) { Step ('  winget exit code 0x{0:X8}' -f $code) }
+        if ($code -ne -2147467260) { break }
+        Step '  winget updated itself; continuing with the rest'; Start-Sleep -Seconds 20
+    }
 }
-else { Step 'Every present device has a working driver' }
+finally { [void](Invoke-Winget @('pin', 'remove', '--id', 'Microsoft.Office', '--exact', '--disable-interactivity')) }
 
-# ---- 7. your provisioning packages: the hand-off to your management tools, last
-if ($Provisioning) { Install-ProvisioningPackages }
-Done
+# ---- 8 to 10.
+Complete-Stage

@@ -24,7 +24,7 @@ This is the network boot Microsoft documents in [Configure a PXE server to load 
 - **Bring your own files.** Use any `autounattend.xml`, serve your own Windows ISO, or serve a WinPE that runs its own deployment. See [The install](docs/answer-file.md) and [Your own ISO](docs/own-iso.md).
 - **Storage drivers for WinPE.** The current Intel RST/VMD drivers come straight from Intel, so WinPE sees NVMe disks on modern Intel machines. Add your own WinPE drivers (e.g. for a dock's network adapter) and files for the new Windows. See [Drivers for WinPE and custom files](docs/drivers.md).
 - **Provisioning packages.** Drop in your own packages, such as an RMM's onboarding package, or let the container keep a bulk-enrollment package that joins each device to Entra ID and Intune, renewed automatically. Each is applied once the baseline is in place, then deleted from the device. See [Provisioning packages](docs/provisioning.md) and [Entra enrollment package](docs/enrollment-package.md).
-- **A baseline at first logon, then a hand-off.** Drivers (Windows Update, then the manufacturer's business tool), runtimes and your own baseline software, including Microsoft 365 Apps, are installed during the build for all users. From there, your management tools take over. See [Software at first logon](docs/software.md) and [Best practices](#best-practices).
+- **A baseline at first logon, then a hand-off.** The manufacturer's driver pack, runtimes and your own baseline software, including Microsoft 365 Apps, are installed during the build for all users. Then the device updates itself at the sign-in screen, restarting as needed, until Windows, drivers and firmware are current. From there, your management tools take over. See [Software at first logon](docs/software.md) and [Best practices](#best-practices).
 - **No vendor software from the firmware.** Programs that the firmware pushes into Windows (WPBT) are blocked. See [Software installs from firmware](docs/firmware-software.md).
 
 ## Supported integrations
@@ -73,7 +73,7 @@ Everything is set with environment variables (`-e NAME=value`); there is no web 
 | `WINDOWS_LANG` | `en-us` | Media language | [Windows 11](docs/windows-media.md) |
 | `AUTOUNATTEND_URL` | *(empty)* | A Schneegans generator link: the container generates the answer file from it and keeps it current. It holds your local admin password, so mask it | [Answer file](docs/answer-file.md#answer-file-from-a-schneegans-generator-link) |
 | `PROVISIONING_PACKAGE` | `false` | `true`: keep a current bulk-enrollment package (`entra-enrollment.ppkg`) in the provisioning folder that joins each device to Entra ID and Intune. One organization only | [Entra enrollment package](docs/enrollment-package.md) |
-| `OEM_DRIVERS` | `business` | `business`: the manufacturer's business update tool, or its driver pack. `all`: also the consumer tool where no business tool applies. `none`: neither. Windows Update drivers are always installed | [Software: drivers](docs/software.md#drivers) |
+| `OEM_DRIVERS` | `business` | `business`: the manufacturer's driver pack and business update tool. `all`: also the consumer tool where no business tool applies. `none`: neither. Everything Windows Update offers is always installed | [Software: drivers](docs/software.md#drivers) |
 | `CHIP_DRIVERS` | `false` | `true`: also install the Intel, NVIDIA and AMD driver tools for the hardware found | [Software: drivers](docs/software.md#drivers) |
 | `RUNTIMES` | `supported` | `supported`: runtimes their makers still support (Visual C++, .NET, Java and more). `all`: also older ones. `none`: no runtimes | [Software: runtimes](docs/software.md#runtimes) |
 
@@ -134,7 +134,7 @@ Each published image is also tagged with its date and commit, for example `ghcr.
 Built on [dnsmasq](https://thekelleys.org.uk/dnsmasq/doc.html) (TFTP), [Samba](https://www.samba.org), [wimlib](https://wimlib.net), [hivex](https://libguestfs.org/hivex.3.html) and [osslsigncode](https://github.com/mtrojnar/osslsigncode), all as unmodified Ubuntu packages.
 
 The first-logon stage uses these projects at build time (none of their code is in this repository or the image; credit for the work goes to them):
-- [OSD PowerShell module](https://github.com/OSDeploy/OSD) (the engine behind OSDCloud), David Segura / Recast Software and contributors, GPL-3.0: Windows Update drivers, Dell and HP support checks, HP Image Assistant, OEM driver packs.
+- [OSD PowerShell module](https://github.com/OSDeploy/OSD) (the engine behind OSDCloud), David Segura / Recast Software and contributors, GPL-3.0: Dell and HP support checks, HP Image Assistant, OEM driver packs.
 - [LSUClient](https://github.com/jantari/LSUClient), jantari, MIT: Lenovo updates.
 - [Get-MSStoreInstaller](https://www.powershellgallery.com/packages/Get-MSStoreInstaller), MIT: Microsoft Store download links.
 - [OEMScout](https://github.com/consigcody94/OEMScout), consigcody94, MIT: the approach for the vendor support checks.
