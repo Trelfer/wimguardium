@@ -1,6 +1,4 @@
-<p align="center"><img src="logo.svg" width="96" alt="WIMguardium logo"></p>
-
-# WIMguardium
+<p align="center"><img src="brand/svg/WIMguardium-title.svg" width="720" alt="WIMguardium"></p>
 
 A containerized approach to deploying Windows 11 over the network that prioritizes automation and security. It uses Microsoft's own signed boot files, making it a first-party Secure Boot solution that needs no changes to out-of-the-box firmware settings.\*
 
@@ -138,6 +136,8 @@ The first-logon stage uses these projects at build time (none of their code is i
 - [LSUClient](https://github.com/jantari/LSUClient), jantari, MIT: Lenovo updates.
 - [Get-MSStoreInstaller](https://www.powershellgallery.com/packages/Get-MSStoreInstaller), MIT: Microsoft Store download links.
 - [OEMScout](https://github.com/consigcody94/OEMScout), consigcody94, MIT: the approach for the vendor support checks.
+
+The logo ([brand files and guide](brand/)): feather icon made by [Lorc](https://lorcblog.blogspot.com), [game-icons.net](https://game-icons.net/1x1/lorc/feather.html), [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), modified; shield from [Lucide](https://lucide.dev), ISC, modified; letters from [Noto Sans](https://notofonts.github.io), SIL Open Font License 1.1.
 
 ## License
 
