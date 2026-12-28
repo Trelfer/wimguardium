@@ -8,23 +8,29 @@ included). It never fails the build and never restarts the machine: every step l
 on. Everything is installed for all users. Its last step registers a startup task that runs
 the update rounds (-Updates) from the build's final restart on.
 
-  -Oem business       1. the model's OEM driver pack, if the manufacturer publishes one
-                      2. the OEM's business update tool where it supports the model: Dell
-                         Command Update, HP Image Assistant, Lenovo updates (LSUClient, plus
-                         Lenovo System Update on Think models). The update rounds run it.
-  -Oem all            3. as business, plus the OEM's consumer tool (wimguardium-software.json) where
-                         no business tool supports the model. Most consumer tools cannot run
-                         updates unattended, so they are installed for the user to run.
-  -Oem none              no OEM tools or driver packs
-  -Chip               4. the chip vendors' driver tools (Intel, NVIDIA, AMD; wimguardium-software.json)
-  -Runtimes supported 5. runtimes still supported by their makers: Visual C++ 2015 and later,
+  -DriverTools        drivers from the hardware makers, lightweight and independent tools only:
+                      1. the model's OEM driver pack, if the manufacturer publishes one
+                      2. the OEM's business update CLI where it supports the model, which the
+                         update rounds then run: Dell Command Update, HP Image Assistant, Lenovo
+                         updates (LSUClient, plus Lenovo System Update on Think models)
+                      3. a board/vendor tool (wimguardium-software.json) where no business CLI
+                         supports the model: GIGABYTE @BIOS, MSI Live Update, ASUS DriverHub and
+                         more. These cannot update unattended, so they are only installed, for
+                         someone to run (the log says so)
+                      4. the chip vendors' driver tools (wimguardium-software.json): Intel Driver
+                         & Support Assistant, the ZenitH-AT NVIDIA updater (current display driver,
+                         silent, driver only), AMD Software
+                      Where CONSUMER_APPS is on and the maker's companion app covers the same job,
+                      the overlapping tool above is skipped in its favour. Off by default; without
+                      it, drivers come from Windows Update and the update rounds alone.
+  -ConsumerApps       the maker's companion app for the brand, apart from the driver tools above
+                      and installed for the user to run (wimguardium-software.json): Dell
+                      SupportAssist, HP Support Assistant, Lenovo Vantage, MyASUS, ASUS Armoury
+                      Crate, MSI Center, Razer Synapse, Acer Care Center, dynabook Support Utility,
+                      the NVIDIA App. Off by default.
+  -Runtimes           5. runtimes still supported by their makers: Visual C++ 2015 and later,
                          every supported .NET (Desktop x64 + x86, ASP.NET Core), .NET Framework
-                         3.5, and every Java LTS Eclipse Temurin ships (JRE)
-  -Runtimes all          as supported, plus runtimes old software may still need, each one
-                         side by side with the newer ones: Visual C++ 2005-2013, retired .NET
-                         releases back to 3.1, DirectX 9 (June 2010), the Visual Studio Tools
-                         for Office runtime. Most get no more security fixes.
-  -Runtimes none         no runtimes
+                         3.5, and every Java LTS Eclipse Temurin ships (JRE). Off: no runtimes.
   -Software           6. your software: C:\Windows\Setup\Software\software.txt (winget, Store
                          and download lines) and any installers dropped next to it
   (always)            7. winget upgrade --all
@@ -46,6 +52,7 @@ Run by the startup and sign-in tasks it registers, not by hand:
 Built on other projects, downloaded at run time and not part of this one:
   OSD module (OSDCloud), David Segura / Recast Software, GPL-3.0  https://github.com/OSDeploy/OSD
   LSUClient, jantari, MIT                                         https://github.com/jantari/LSUClient
+  nvidia-update (NVIDIA driver), ZenitH-AT, MIT                   https://github.com/ZenitH-AT/nvidia-update
   Get-MSStoreInstaller (Store download links), HJA, MIT           https://www.powershellgallery.com/packages/Get-MSStoreInstaller
 Support checks follow OEMScout (consigcody94, MIT, https://github.com/consigcody94/OEMScout).
 
@@ -53,9 +60,9 @@ Logs: C:\ProgramData\Build\Software.log, Updates.log, License.log
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('none', 'business', 'all')][string]$Oem = 'business',
-    [switch]$Chip,
-    [ValidateSet('none', 'supported', 'all')][string]$Runtimes = 'supported',
+    [switch]$DriverTools,
+    [switch]$ConsumerApps,
+    [switch]$Runtimes,
     [switch]$Software,
     [switch]$Provisioning,
     [string[]]$Include = @(),
@@ -390,10 +397,50 @@ function Install-FromWeb($Source) {
         Step "  downloading $url"
         $file = Join-Path $Work ([IO.Path]::GetFileName(([uri]$url).AbsolutePath))
         Get-File $url $file $Source.referer
+        # An archive: unpack it and run the named installer from inside (e.g. MSI Live Update).
+        if ($Source.extract) {
+            $xd = Join-Path $Work ('x_' + [IO.Path]::GetFileNameWithoutExtension($file))
+            Remove-Item -Path $xd -Recurse -Force -ErrorAction SilentlyContinue
+            Expand-Archive -Path $file -DestinationPath $xd -Force -ErrorAction Stop
+            $inner = Get-ChildItem -Path $xd -Recurse -File -Filter $Source.extract | Select-Object -First 1
+            if (-not $inner) { Step "  $($Source.extract) is not in the archive"; return $false }
+            $file = $inner.FullName
+        }
         if (-not (Test-Signed $file $Source.signer)) { return $false }
-        return (Invoke-Installer $file $Source.args)
+        $okCodes = if ($Source.okCodes) { @([int[]]$Source.okCodes) } else { @() }
+        return (Invoke-Installer $file $Source.args -OkCodes $okCodes)
     }
     catch { Step "  download failed: $($_.Exception.Message)"; return $false }
+}
+
+# A PowerShell script from another project (not part of this one), downloaded and run once,
+# then deleted. Used for the NVIDIA driver (ZenitH-AT/nvidia-update): it finds and installs the
+# current display driver silently. It extracts the driver package with 7-Zip, so when none is
+# present one is staged for the run and removed after (archiver: 7zip). No optional-components.cfg
+# is written next to it, so only the display driver installs -- not the NVIDIA App or overlay.
+function Install-FromScript($Source) {
+    $file = $null; $added7z = $false
+    try {
+        if ($Source.archiver -eq '7zip') {
+            if (Get-ItemProperty -Path 'HKLM:\SOFTWARE\7-Zip' -Name Path -ErrorAction SilentlyContinue) { Step '  7-Zip is present; using it to extract the driver' }
+            else {
+                Step '  staging 7-Zip to extract the driver (removed again afterwards)'
+                $added7z = Install-Winget '7zip.7zip'
+                if (-not $added7z) { Step '  7-Zip could not be staged; the driver cannot be extracted'; return $false }
+            }
+        }
+        $file = Join-Path $Work ([IO.Path]::GetFileName(([uri]$Source.script).AbsolutePath))
+        Step "  downloading $($Source.script)"
+        Get-File $Source.script $file
+        $log = Join-Path $LogDir 'Nvidia.log'
+        $okCodes = if ($Source.okCodes) { @([int[]]$Source.okCodes) } else { @() }
+        return (Invoke-Installer 'powershell.exe' "-NoProfile -ExecutionPolicy Bypass -File `"$file`" $($Source.args) -LogFilePath `"$log`"" -Minutes 40 -OkCodes $okCodes)
+    }
+    catch { Step "  script run failed: $($_.Exception.Message)"; return $false }
+    finally {
+        if ($file -and (Test-Path $file)) { Remove-Item -Path $file -Force -ErrorAction SilentlyContinue }
+        if ($added7z) { Step '  removing the staged 7-Zip'; [void](Invoke-Winget @('uninstall', '--id', '7zip.7zip', '--exact', '--silent', '--accept-source-agreements', '--disable-interactivity')) }
+    }
 }
 
 # A Windows optional feature (e.g. NetFx3, whose files come from Windows Update).
@@ -415,19 +462,27 @@ function Install-Tool($Tool) {
         $ok = if ($s.winget) { Install-Winget $s.winget -InstallerType $s.installerType }
               elseif ($s.store) { Step "  Microsoft Store product $($s.store)"; Install-StoreApp $s.store $s.signer }
               elseif ($s.feature) { Enable-Feature $s.feature }
+              elseif ($s.script) { Install-FromScript $s }
               elseif ($s.page -or $s.url) { Install-FromWeb $s }
         if ($ok) { Step "  $($Tool.name) installed"; return $true }
     }
     Step "  $($Tool.name) could not be installed from any source"; return $false
 }
 
+# When CONSUMER_APPS installs the maker's companion app and it covers the same job as a driver
+# tool, the driver tool is skipped. Returns the apps entry named by the tool's supersededByApp
+# field, but only when CONSUMER_APPS is on and that app matches this hardware; otherwise $null.
+function Get-SupersedingApp($Tool) {
+    if (-not ($ConsumerApps -and $Tool.supersededByApp -and $tools.apps)) { return $null }
+    @($tools.apps | Where-Object { $_.name -eq $Tool.supersededByApp -and (Test-Match $_.match) }) | Select-Object -First 1
+}
+
 # ---------------------------------------------------------------- runtimes
-# .NET: every release channel from Microsoft's own release catalog, so new and retired
-# versions are picked up without changes here. Supported = support phase active or
-# maintenance; all = also out-of-support channels back to 3.1 (the first with a Windows
-# Desktop runtime that current apps use). x64 Desktop and ASP.NET Core runtimes come from
-# winget first; the catalog's own links (SHA-512 published) are the fallback, and the
-# only source for the x86 Desktop runtime (32-bit apps).
+# .NET: every release channel from Microsoft's own release catalog, so new versions are
+# picked up without changes here. Only channels their makers still support (support phase
+# active or maintenance). x64 Desktop and ASP.NET Core runtimes come from winget first; the
+# catalog's own links (SHA-512 published) are the fallback, and the only source for the x86
+# Desktop runtime (32-bit apps).
 function Get-DotNetFile($Release, [string]$Part, [string]$Rid) {
     $Release.$Part.files | Where-Object { $_.rid -eq $Rid -and $_.name -like '*.exe' } | Select-Object -First 1
 }
@@ -444,14 +499,11 @@ function Install-DotNetFile($File, [string]$Label) {
     }
     catch { Step "  $Label download failed: $($_.Exception.Message)"; return $false }
 }
-function Install-DotNet([bool]$All) {
+function Install-DotNet {
     try { $idx = Invoke-RestMethod -Uri 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json' -TimeoutSec 60 -ErrorAction Stop }
     catch { Step ".NET: Microsoft's release catalog is not reachable ($($_.Exception.Message))"; return }
     $arm = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64'
-    $chans = @($idx.'releases-index' | Where-Object {
-            $ph = $_.'support-phase'
-            ($ph -in 'active', 'maintenance') -or ($All -and $ph -eq 'eol' -and [version]$_.'channel-version' -ge [version]'3.1')
-        } | Sort-Object { [version]$_.'channel-version' })
+    $chans = @($idx.'releases-index' | Where-Object { $_.'support-phase' -in 'active', 'maintenance' } | Sort-Object { [version]$_.'channel-version' })
     Step ".NET: $(($chans | ForEach-Object { "$($_.'channel-version') ($($_.'support-phase'))" }) -join ', ')"
     foreach ($c in $chans) {
         $v = $c.'channel-version'
@@ -496,13 +548,12 @@ function Install-Java {
     $jv = cmd.exe /c 'java -version 2>&1' | Select-Object -First 1
     if ($jv) { Step "Java on the PATH: $jv" }
 }
-function Install-Runtimes([string]$Level) {
-    $all = $Level -eq 'all'
+function Install-Runtimes {
     $arm = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64'
-    Step "Runtimes: $(if ($all) { 'supported and out-of-support' } else { 'supported only' })"
-    # Fixed entries (Visual C++, .NET Framework 3.5, DirectX, VSTO) from wimguardium-software.json
-    foreach ($t in @($tools.runtimes | Where-Object { ($all -or $_.level -ne 'all') -and ($arm -or -not $_.arm64) })) { [void](Install-Tool $t) }
-    Install-DotNet $all
+    Step 'Runtimes: the versions their makers still support'
+    # Fixed entries (Visual C++, .NET Framework 3.5) from wimguardium-software.json
+    foreach ($t in @($tools.runtimes | Where-Object { $arm -or -not $_.arm64 })) { [void](Install-Tool $t) }
+    Install-DotNet
     Install-Java
 }
 
@@ -980,7 +1031,7 @@ function Invoke-UpdateRound {
         Set-ItemProperty -Path $UpdateKey -Name Round -Value $round -Type DWord
         Set-ItemProperty -Path $UpdateKey -Name Installed -Value ([string[]]$State.Installed) -Type MultiString
         $restart = $false
-        if ($Oem -ne 'none') {
+        if ($DriverTools) {
             try { if (@(Update-FromOem $State)[-1]) { $restart = $true } }
             catch { Step "Manufacturer's updates failed: $($_.Exception.Message)"; $State.Failed += 'oem' }
         }
@@ -1020,8 +1071,8 @@ function Complete-Stage {
     # 9. the update rounds, from the build's final restart on
     try {
         Remove-Item -Path $UpdateKey -Recurse -Force -ErrorAction SilentlyContinue
-        Register-StageTask $UpdateTask "-Updates -Oem $Oem" (Get-StartupTrigger) (Get-SystemPrincipal) -Hours 8
-        Step "Update rounds (Windows Update$(if ($Oem -ne 'none') { ", the manufacturer's updates" })): start with the next restart; log $LogDir\Updates.log"
+        Register-StageTask $UpdateTask "-Updates$(if ($DriverTools) { ' -DriverTools' })" (Get-StartupTrigger) (Get-SystemPrincipal) -Hours 8
+        Step "Update rounds (Windows Update$(if ($DriverTools) { ", the manufacturer's updates" })): start with the next restart; log $LogDir\Updates.log"
     }
     catch { Step "The update rounds could not be set up: $($_.Exception.Message)" }
     # 10. your provisioning packages: the hand-off to your management tools, last
@@ -1083,7 +1134,7 @@ Step 'Software stage (WIMguardium)'
 Step "Device: $Make | $($cs.Model) | $($csp.Version) | board $($board.Manufacturer) $($board.Product) | $(if ($isLaptop) { 'laptop' } else { 'desktop' })"
 $wpbt = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name DisableWpbtExecution -ErrorAction SilentlyContinue).DisableWpbtExecution
 Step "Software installs from firmware (WPBT): $(if ($wpbt -eq 1) { 'blocked' } else { 'allowed' })"
-Step "Settings: OEM=$Oem$(if ($Chip) { ' chip vendors' }) runtimes=$Runtimes$(if ($Software) { ' your software' })$(if ($Include) { " include=$($Include -join ',')" })"
+Step "Settings: drivers=$(if ($DriverTools) { 'on' } else { 'off (Windows Update only)' }) apps=$(if ($ConsumerApps) { 'on' } else { 'off' }) runtimes=$(if ($Runtimes) { 'on' } else { 'off' })$(if ($Software) { ' your software' })$(if ($Include) { " include=$($Include -join ',')" })"
 
 $tools = $null
 try { $tools = Get-Content -Path (Join-Path $PSScriptRoot 'wimguardium-software.json') -Raw -ErrorAction Stop | ConvertFrom-Json }
@@ -1116,7 +1167,7 @@ catch { Step "Could not install the OSD module ($($_.Exception.Message)); its st
 
 # ---- 1. the model's OEM driver pack, the manufacturer's full driver set (OSD's catalogs cover
 # these makes only). Dell, HP, Lenovo and Surface publish them mostly for business models.
-if ($Oem -ne 'none' -and $osd -and $Make -match '^(Dell|HP|Hewlett|LENOVO|Microsoft|Panasonic)') {
+if ($DriverTools -and $osd -and $Make -match '^(Dell|HP|Hewlett|LENOVO|Microsoft|Panasonic)') {
     try {
         $pack = Get-OSDCloudDriverPack
         if ($pack) {
@@ -1145,7 +1196,7 @@ if ($Oem -ne 'none' -and $osd -and $Make -match '^(Dell|HP|Hewlett|LENOVO|Micros
 # ---- 2. the OEM's business update tool (each vendor's own support check first). Installed
 # here; the update rounds after the build run it.
 $businessTool = $false     # a business update tool supports this model
-if ($Oem -ne 'none') {
+if ($DriverTools) {
     try {
         switch -Regex ($Make) {
             '^(Dell|Alienware)' {
@@ -1185,29 +1236,56 @@ if ($Oem -ne 'none') {
     catch { Step "OEM business tool step failed: $($_.Exception.Message)" }
 }
 
-# ---- 3. consumer tool, only where no business tool supports the model
-if ($tools -and $Oem -eq 'all') {
-    if ($businessTool) { Step 'Consumer tools: not needed (a business tool supports this model)' }
+# ---- 3. board/vendor tool, only where no business CLI supports the model. These cannot update
+# unattended (unlike the business CLIs), so they are only installed, for someone to run.
+if ($tools -and $DriverTools) {
+    if ($businessTool) { Step 'Board/vendor tool: not needed (a business update CLI supports this model)' }
     else {
-        $hit = @($tools.consumer | Where-Object { Test-Match $_.match } | Select-Object -First 1)
-        if ($hit) { [void](Install-Tool $hit[0]) } else { Step "Consumer tools: none listed for $Make" }
+        $hit = @($tools.vendor | Where-Object { Test-Match $_.match } | Select-Object -First 1)
+        if ($hit) {
+            $sup = Get-SupersedingApp $hit[0]
+            if ($sup) { Step "$($hit[0].name): skipped; the companion app $($sup.name) (CONSUMER_APPS) covers it" }
+            elseif (Install-Tool $hit[0]) { Step "  $($hit[0].name): installed for review -- open it to apply any driver or BIOS updates; it does not update unattended" }
+        }
+        else { Step "Board/vendor tool: none listed for $Make (drivers come from Windows Update)" }
     }
 }
 
 # ---- 4. chip vendors' tools
-if ($tools -and $Chip) {
+if ($tools -and $DriverTools) {
     $hits = @($tools.chip | Where-Object { Test-Match $_.match })
-    if ($hits) { foreach ($t in $hits) { [void](Install-Tool $t) } } else { Step 'Chip vendor tools: no matching hardware' }
+    if ($hits) {
+        foreach ($t in $hits) {
+            $sup = Get-SupersedingApp $t
+            if ($sup) { Step "$($t.name): skipped; the companion app $($sup.name) (CONSUMER_APPS) covers it" }
+            else { [void](Install-Tool $t) }
+        }
+    }
+    else { Step 'Chip vendor tools: no matching hardware' }
 }
 
-# ---- named entries (testing)
-foreach ($n in $Include) {
-    $t = @($tools.consumer) + @($tools.chip) + @($tools.runtimes) | Where-Object { $_.name -eq $n } | Select-Object -First 1
+# ---- the makers' companion apps, a separate opt-in from the driver tools, installed for the
+# user: the PC maker's app for the brand, and a component maker's where its hardware is present
+# (the NVIDIA App), so a branded PC with an NVIDIA GPU gets both.
+if ($tools -and $ConsumerApps) {
+    $hits = @($tools.apps | Where-Object { Test-Match $_.match })
+    if ($hits) {
+        foreach ($t in $hits) {
+            if (Install-Tool $t) { Step "  $($t.name): the maker's companion app, installed for the user" }
+        }
+    }
+    else { Step "Companion app: none listed for $Make" }
+}
+
+# ---- named entries (testing). One -Include may carry several comma-separated names (that is how
+# DRIVERS_INCLUDE arrives: a single quoted argument), so split them out here.
+foreach ($n in @($Include | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+    $t = @($tools.vendor) + @($tools.apps) + @($tools.chip) + @($tools.runtimes) | Where-Object { $_.name -eq $n } | Select-Object -First 1
     if ($t) { [void](Install-Tool $t) } else { Step "No wimguardium-software.json entry named '$n'" }
 }
 
 # ---- 5. runtimes, the foundation your software builds on
-if ($Runtimes -ne 'none') { Install-Runtimes $Runtimes }
+if ($Runtimes) { Install-Runtimes }
 
 # ---- 6. your software
 if ($Software) { Install-YourSoftware }

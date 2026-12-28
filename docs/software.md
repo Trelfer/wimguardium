@@ -12,8 +12,8 @@ Audio, cameras (and so Windows Hello), graphics, and sometimes touchpad or newer
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `OEM_DRIVERS` | `business` | `business`: the model's **OEM driver pack**, and the manufacturer's **business update tool** where it supports the model, run unattended for drivers, BIOS and firmware. `all`: as `business`, plus the manufacturer's **consumer tool** on models no business tool supports. `none`: neither, so drivers come from Windows Update |
-| `CHIP_DRIVERS` | `false` | `true`: install the chip makers' driver tools for the hardware found: **Intel Driver & Support Assistant**, **NVIDIA App**, **AMD Software** |
+| `DRIVER_TOOLS` | `false` | `true`: install the hardware makers' lightweight, independent driver tools for the hardware found — the model's **OEM driver pack**, the **business update CLI** where it supports the model (Dell Command Update, HP Image Assistant, Lenovo), a lean **board/vendor tool** where no business CLI applies, and the **chip makers' tools** (Intel Driver & Support Assistant, the NVIDIA display driver, AMD Software). `false`: none, so drivers come from Windows Update |
+| `CONSUMER_APPS` | `false` | `true`: install the PC maker's **companion app** for the brand, for the user to run — see [Vendor companion apps](#vendor-companion-apps). Separate from, and composable with, `DRIVER_TOOLS` |
 
 **During the build:**
 1. **OEM driver pack**: every driver the manufacturer publishes for the model, in one download (Dell, HP, Lenovo, Microsoft Surface, Panasonic). Manufacturers publish packs mostly for their business models; for others the log says there is none, and the update rounds supply the drivers.
@@ -24,8 +24,10 @@ Audio, cameras (and so Windows Hello), graphics, and sometimes touchpad or newer
    | Dell, Alienware | system SKU in Dell's update catalog | Dell Command Update (winget); usage data off |
    | HP | HP Image Assistant reference file for the board | HP Image Assistant |
    | Lenovo | per-model update catalog (consumer models have one too) | [LSUClient](https://github.com/jantari/LSUClient) installs Lenovo's updates, BIOS included. Think models also get Lenovo System Update (winget) for later updates |
-3. **Consumer tool** (`OEM_DRIVERS=all`), only if no business tool supports the model: Dell SupportAssist, HP Support Assistant, Lenovo Vantage, MyASUS (laptops), ASUS Armoury Crate (ASUS boards), MSI Center, GIGABYTE @BIOS, Razer Synapse 4, Acer Care Center, Samsung Update, dynabook Support Utility, Fujitsu DeskUpdate. Most of these can't run updates unattended, so they're installed for the user (or you) to run.
-4. **Chip vendor tools** (`CHIP_DRIVERS=true`) for the Intel, NVIDIA or AMD hardware present. They may replace an OEM driver with the chip maker's newer one.
+3. **Board/vendor tool**, only where no business CLI supports the model: a lightweight, independent updater — **GIGABYTE @BIOS**, **MSI Live Update** (desktop boards), **ASUS DriverHub**, **Fujitsu DeskUpdate**, **Samsung Update**. Each comes from the maker's own signed download. They can't update unattended, so WIMguardium only installs them and the log flags that **manual review or triggering may be needed**. MSI Live Update is a desktop-only tool, so it's skipped on all-in-ones and laptops; MSI's own one-time driver component arrives separately through Windows Update on MSI hardware, which the update rounds install.
+4. **Chip vendor tools** for the Intel, NVIDIA or AMD hardware present. They may replace an OEM driver with the chip maker's newer one. For **Intel** and **AMD** this is the maker's own tool (Intel Driver & Support Assistant; AMD Software, from AMD's current download). For **NVIDIA** it's the current **display driver**, installed silently and **driver-only** — no GeForce Experience, no NVIDIA App, no overlay — using [`ZenitH-AT/nvidia-update`](https://github.com/ZenitH-AT/nvidia-update) (MIT), a PowerShell script downloaded on the device, run once and deleted. It finds the right driver through NVIDIA's own lookup service and extracts it with 7-Zip; when 7-Zip isn't already present one is installed for the run and removed again afterwards. NVIDIA ships one driver on two release tracks — **Game Ready** (frequent, game-focused) and **Studio** (less frequent, validated against creative apps); at equal version they're the same driver, so WIMguardium installs the Game Ready track. If you want the Studio track, set `CONSUMER_APPS=true` for the **NVIDIA App**, which installs the driver instead (the gating below) and lets the user switch tracks.
+
+   **When a companion app overlaps a driver tool.** With `CONSUMER_APPS=true`, a board/vendor or chip tool whose job the brand's companion app already covers is **skipped in its favour**, so the two don't both install: **ASUS DriverHub** gives way to **ASUS Armoury Crate**, **MSI Live Update** to **MSI Center**, and the **NVIDIA display driver** to the **NVIDIA App**. The business update CLIs (Dell/HP/Lenovo) are never skipped — they update unattended, which the companion apps don't.
 
 **Where tools come from**, tried in this order for each tool:
 1. **winget** (community repository; installed for all users).
@@ -35,8 +37,13 @@ Audio, cameras (and so Windows Hello), graphics, and sometimes touchpad or newer
    - rg-adguard is the fallback for the download links.
 3. A **vendor page** read at build time for the current download link (AMD).
 4. A **fixed vendor link**, only as a last resort.
+5. A **script from another project** — downloaded, run once, then deleted (the NVIDIA display driver, above).
 
 Downloads outside winget and the Store are checked for a valid signature from the expected publisher before they run. The full list, with every package ID and match rule, is [`wimguardium-software.json`](../wimguardium/software/wimguardium-software.json); pull requests for more vendors are welcome.
+
+### Vendor companion apps
+
+`DRIVER_TOOLS` is about **drivers and firmware**. The PC and component makers also ship a **companion app** — Dell SupportAssist, Lenovo Vantage, HP Support Assistant, MyASUS, ASUS Armoury Crate, MSI Center, Razer Synapse, Acer Care Center, dynabook Support Utility, the NVIDIA App. That's a different thing: a user-facing hub for support, warranty, RGB and fan control, driver settings and the like. Set **`CONSUMER_APPS=true`** to install the one that matches the brand, for the user to run. It's separate from `DRIVER_TOOLS` and composes with it — you can have the lean driver tools, the companion app, both, or neither. Where a companion app covers the same job as a driver tool, the driver tool is skipped in its favour (see the gating note under step 4 above).
 
 ## Update rounds
 
@@ -64,21 +71,20 @@ The foundation most software expects, so its installers don't stop to fetch prer
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `RUNTIMES` | `supported` | `supported`: runtimes their makers still support. `all`: also older runtimes that older software may need. `none`: no runtimes |
+| `RUNTIMES` | `true` | `true`: install the runtimes their makers still support. `false`: no runtimes |
 
-| | `supported` | added by `all` |
-|---|---|---|
-| Visual C++ | 2015 and later (x64, x86; ARM64 on ARM devices) | 2005, 2008, 2010, 2012, 2013 (x64, x86) |
-| .NET | every release Microsoft still supports (today 10 and 11): Desktop Runtime x64 and x86, ASP.NET Core Runtime | every retired release back to 3.1 |
-| .NET Framework | 3.5 (includes 2.0 and 3.0; 4.8.1 is built into Windows 11) | |
-| Java | Eclipse Temurin JRE for every LTS release Adoptium ships (today 8, 11, 17, 21, 25) | |
-| Other | | DirectX 9 End-User Runtime (June 2010), Visual Studio Tools for Office runtime |
+| | installed with `RUNTIMES=true` |
+|---|---|
+| Visual C++ | 2015 and later (x64, x86; ARM64 on ARM devices) |
+| .NET | every release Microsoft still supports (today 10 and 11): Desktop Runtime x64 and x86, ASP.NET Core Runtime |
+| .NET Framework | 3.5 (includes 2.0 and 3.0; 4.8.1 is built into Windows 11) |
+| Java | Eclipse Temurin JRE for every LTS release Adoptium ships (today 8, 11, 17, 21, 25) |
 
-- **Side by side.** Everything `all` adds installs next to the newer runtimes and replaces none of them: each Visual C++ year, each .NET release and DirectX 9 are separate runtimes, and the Visual Studio Tools for Office runtime is only used by Office add-ins built on it.
-- **Never stale.** The .NET releases come from Microsoft's own release catalog and the Java releases from Adoptium's, both read at build time. So a new .NET or Java LTS is picked up, and a retired .NET moves from `supported` to `all`, without a container update.
+- **Supported only.** WIMguardium installs the versions their makers still support — not out-of-support runtimes (old Visual C++ years, retired .NET releases, DirectX 9). A modern Windows 11 fleet rarely needs those; where a specific legacy app does, deliver that prerequisite from your management layer (NinjaOne, Intune or similar) to the machines that need it, rather than to every build.
+- **Never stale.** The .NET releases come from Microsoft's own release catalog and the Java releases from Adoptium's, both read at build time, so a new .NET or Java LTS is picked up without a container update.
 - **Sources.** winget first. The fallbacks are Microsoft's version-agnostic links (Visual C++), Microsoft's .NET catalog links (SHA-512 checked; also the only source for the x86 Desktop Runtime) and Adoptium's latest-installer link (Java). .NET Framework 3.5 is a Windows feature whose files come from Windows Update.
 - **Java on the PATH.** Each Temurin JRE installs side by side; the log shows which `java` the PATH finds.
-- **Out of support means unpatched.** Most of what `all` adds gets no more security fixes. Use it when your software needs them, and patch what you install either way (NinjaOne, Intune or similar). The JREs and .NET also need ongoing updates.
+- **Keep them patched.** The JREs and .NET need ongoing updates; the update rounds and your management layer carry that on.
 
 ## Your software
 
@@ -110,10 +116,10 @@ office:Configuration.xml                       # Microsoft 365 Apps / Office (se
 - **Requirements.** An answer file with FirstLogon commands. Schneegans files have them, and with auto-logon they run unattended. Without them the stage doesn't run.
 - **Never fails a build, never restarts mid-way.** Every step logs and moves on. Without internet only the installers in your software folder run; the update rounds follow once there is a connection.
 - **winget upgrades leave Microsoft 365 Apps alone.** Office updates itself, and winget's package would reinstall it without your configuration file.
-- **Time.** Installing the OSD module takes about 3 minutes, and a driver pack about 5–20. `RUNTIMES=all` adds about 50 installs and, in testing, about 1 h 40 min (the DirectX web setup alone about 25 min, .NET Framework 3.5 about 15); `supported` is much shorter.
+- **Time.** Installing the OSD module takes about 3 minutes, and a driver pack about 5–20. `RUNTIMES=true` installs the supported Visual C++, .NET, .NET Framework 3.5 and Java LTS runtimes; .NET Framework 3.5 alone takes about 15 minutes.
 - **Always the latest.** Nothing is pinned: every build downloads the current release of each tool, runtime and app on the device.
 
-**Tested so far** (in a VM, every setting on): the firmware install block, the update rounds (an optional preview update, the restarts, and the clean-up at the end), the license check and its sign-in notice (Windows' own activation notification, re-triggered at sign-in), winget upgrades, the unknown-make path, a winget install for all users (Intel Driver & Support Assistant) and a Store app provisioned for all users (Samsung Update), every runtime in `RUNTIMES=all` (Visual C++ 2005 to 2015+, .NET Framework 3.5, VSTO, DirectX, .NET 3.1 to 11 including 32-bit and ASP.NET Core, Java 8 to 25), and each kind of software-list entry (winget, Store, a signed MSI link, a dropped NSIS EXE, an Office configuration file). The driver packs, the Dell, HP and Lenovo paths, the other consumer and chip tools, and the vendor-page download (AMD) still need real hardware; this section will say so as each one is confirmed.
+**Tested so far** (in a VM, every setting on): the firmware install block, the update rounds (an optional preview update, the restarts, and the clean-up at the end), the license check and its sign-in notice (Windows' own activation notification, re-triggered at sign-in), winget upgrades, the unknown-make path, a winget install for all users (Intel Driver & Support Assistant) and a Store app provisioned for all users (Samsung Update), every supported runtime (Visual C++ 2015+, .NET 10 and 11 including 32-bit and ASP.NET Core, .NET Framework 3.5, Java 8 to 25), and each kind of software-list entry (winget, Store, a signed MSI link, a dropped NSIS EXE, an Office configuration file). The driver packs, the Dell, HP and Lenovo paths, the other board/vendor and chip tools (including the NVIDIA display driver, which needs NVIDIA hardware to confirm it installs driver-only), and the vendor-page download (AMD) still need real hardware; this section will say so as each one is confirmed.
 
-Log: `C:\ProgramData\Build\Software.log` on the built device (each MSI also writes a `msi-<name>.log` there, and a driver pack `DriverPack.log`). Progress also shows in the console window during the auto-logon.
+Log: `C:\ProgramData\Build\Software.log` on the built device (each MSI also writes a `msi-<name>.log` there, a driver pack `DriverPack.log`, and the NVIDIA driver tool `Nvidia.log`). Progress also shows in the console window during the auto-logon.
 

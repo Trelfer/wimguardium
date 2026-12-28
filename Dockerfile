@@ -55,9 +55,9 @@ ENV SERVER_IP="" \
     WINDOWS_MEDIA=consumer \
     WINDOWS_LANG=en-us \
     PROVISIONING_PACKAGE=false \
-    OEM_DRIVERS=business \
-    CHIP_DRIVERS=false \
-    RUNTIMES=supported
+    DRIVER_TOOLS=false \
+    CONSUMER_APPS=false \
+    RUNTIMES=true
 
 LABEL org.opencontainers.image.title="wimguardium" \
       org.opencontainers.image.description="Network installs of Windows with Secure Boot on, using Microsoft's own signed boot files: proxy DHCP + TFTP + SMB, from stock Windows files." \

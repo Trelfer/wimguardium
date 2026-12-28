@@ -25,7 +25,7 @@
 #   AUTO_UPDATE_SCHEDULE  ""        -> HHMM: also re-check everything daily at that time
 #   PUID, PGID            99, 100   -> the user and group that own /config
 #   AUTOUNATTEND_URL, WINDOWS_MEDIA, WINDOWS_LANG, PROVISIONING_PACKAGE,
-#   OEM_DRIVERS, CHIP_DRIVERS, RUNTIMES  -> see the README
+#   DRIVER_TOOLS, CONSUMER_APPS, RUNTIMES  -> see the README
 #
 # Volumes: /config (settings, answer file, software, provisioning packages, Windows files,
 # served files), /iso (optional: your own ISO, served instead of the built Windows files).

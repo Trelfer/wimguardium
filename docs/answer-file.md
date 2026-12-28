@@ -18,3 +18,25 @@ If you build your `autounattend.xml` with Christoph Schneegans' [unattend genera
 
 At each update check the container downloads the generator's output for your link (one request, about 66 KB) and compares it with the current file. **It only replaces the file when the output actually differs**, so an unchanged result changes nothing that is served. If the site can't be reached or returns something that isn't an answer file, the current file stays. The generator is actively maintained and tracks new Windows releases, so regenerating picks up its fixes for new Windows builds.
 
+## Settings we recommend in your answer file
+
+WIMguardium serves your answer file with two additions of its own; everything else is yours. A few generator options pair well with the build:
+
+- **Firmware app installs (WPBT) — already handled, leave it to us.** WIMguardium blocks the firmware's auto-installed software **before the first boot**, offline, on every build (see [Software installs from firmware](firmware-software.md)). You don't need the generator's *Disable Windows Platform Binary Table* option; selecting it as well does no harm.
+- **Worth turning on in the generator:**
+  - *Disable app suggestions / Content Delivery Manager* — stops the suggested and auto-installed consumer apps. It's consumed at first sign-in, so it belongs in the answer file, not pre-boot.
+  - *Prevent the download of device-specific apps* — stops Windows fetching the companion app some devices advertise (the same idea as WPBT, delivered over the network instead).
+- **Leave off:** *Exclude drivers from Windows Update.* WIMguardium's [update rounds](software.md#update-rounds) rely on Windows Update for drivers, so excluding them drops a main source of coverage — especially on boards with no vendor tool.
+
+### A clean, zero-pin Start menu
+
+Windows re-pins its defaults (Edge, Store, Office…) at each user's first sign-in. To ship an empty **Pinned** area, set the *Configure Start pins* policy to an empty list. The value takes the JSON itself, **not** a path to a `.json` file:
+
+| | |
+|---|---|
+| Key | `HKLM\SOFTWARE\Policies\Microsoft\Windows\Explorer` |
+| Value | `ConfigureStartPins` (REG_SZ) |
+| Data | `{"pinnedList":[],"applyOnce":true}` |
+
+`applyOnce` stamps the empty layout once at first sign-in and then leaves whatever the user pins alone; drop it (or set it `false`) to re-clear at every sign-in. Needs Windows 11 24H2 or newer. Add it through the generator's registry-tweaks or first-logon-script options. *(Lab-verified: the empty list removes the Pinned row entirely; the content form above works, a path to a file does not.)*
+
