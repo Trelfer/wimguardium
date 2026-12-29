@@ -63,7 +63,7 @@ jobs:
         run: |
           docker run --rm --entrypoint bash -v "$PWD:/src:ro" wimguardium:ci -c '
             set -e
-            for f in lib.sh winmedia-build winject-build ppkg-build answerfile-build iso-import \
+            for f in lib.sh winmedia-build winject-build ppkg-build answerfile-build winhance-build dotnet-sdk iso-import \
                      software/wimguardium-software-args software/office-config-check \
                      wimguardium-entrypoint wimguardium-stage wimguardium-watch; do
               bash -n "/src/wimguardium/$f"; echo "ok  $f"

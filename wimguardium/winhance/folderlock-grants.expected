@@ -1,0 +1,11 @@
+private static readonly SecurityIdentifier System = new(WellKnownSidType.LocalSystemSid, null);
+private static readonly SecurityIdentifier Administrators = new(WellKnownSidType.BuiltinAdministratorsSid, null);
+private static readonly SecurityIdentifier Users = new(WellKnownSidType.BuiltinUsersSid, null);
+private static readonly (SecurityIdentifier Sid, FileSystemRights Rights, string IcaclsRights)[] RootGrants =
+[
+(System, FileSystemRights.FullControl, "F"),
+(Administrators, FileSystemRights.FullControl, "F"),
+(Users, FileSystemRights.ReadAndExecute, "RX"),
+];
+public static string IcaclsGrantArguments =>
+string.Join(' ', RootGrants.Select(grant => $"'*{grant.Sid.Value}:(OI)(CI){grant.IcaclsRights}'"));

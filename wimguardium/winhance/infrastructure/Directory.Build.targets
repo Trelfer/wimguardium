@@ -1,0 +1,13 @@
+<Project>
+  <!-- winhance-build copies this folder into Winhance's Infrastructure project folder in the
+       downloaded source; MSBuild reads this file after their project, which compiles every .cs
+       below it, wimguardium\ included. It leaves out what only builds or runs on Windows, and the
+       stand-ins in wimguardium\ take its place (same assembly, namespaces and names):
+         WindowsPackageManager.Interop (needs cswinrt.exe, a Windows-only tool), and the two files
+         that use it: WinGetComSession.cs, WinGetDetectionService.cs   -> wimguardium\WinGet.cs
+         FolderLock.cs (makes Windows account IDs as it loads)        -> wimguardium\FolderLock.cs -->
+  <ItemGroup>
+    <ProjectReference Remove="..\WindowsPackageManager.Interop\WindowsPackageManager.Interop.csproj" />
+    <Compile Remove="Features\SoftwareApps\Services\WinGet\WinGetComSession.cs;Features\SoftwareApps\Services\WinGet\WinGetDetectionService.cs;Features\Common\Utilities\FolderLock.cs" />
+  </ItemGroup>
+</Project>

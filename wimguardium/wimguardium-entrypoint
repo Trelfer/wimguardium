@@ -43,7 +43,9 @@ INJECT_SRC="$CONFIG/injection/custom"    # your WinPE drivers and custom files
 PROVISIONING_DIR="$CONFIG/provisioning"  # provisioning packages: yours, and the enrollment package
 ENROLL_PPKG="$PROVISIONING_DIR/entra-enrollment.ppkg"   # the one PROVISIONING_PACKAGE keeps current
 ENTRA_DIR="$CONFIG/entra"                # its sign-in and token state (secrets, mode 700)
-AUTOINSTALL_DIR="$CONFIG/autoinstall"    # your answer file (autounattend.xml)
+AUTOINSTALL_DIR="$CONFIG/autoinstall"    # your answer file (autounattend.xml, or a Winhance .winhance)
+WINHANCE_DIR="$CONFIG/winhance"          # Winhance's generator, built from its release (winhance-build)
+DOTNET_DIR="$CONFIG/dotnet"              # the .NET SDK the generators build with (dotnet-sdk)
 STAGE_SRC="$CONFIG/firstlogon"           # generated: the first-logon stage, as served in $OEM$
 STAGE_SCRIPT=/usr/local/share/wimguardium/wimguardium-software.ps1
 STAGE_TOOLS=/usr/local/share/wimguardium/wimguardium-software.json   # vendor tools + runtimes
@@ -176,10 +178,10 @@ build_drivers_once() {
 # wimguardium-software.ps1 and its catalog are served in $OEM$ (-> C:\Windows\Setup\Scripts),
 # your software folder goes to C:\Windows\Setup\Software and your provisioning packages to
 # C:\Windows\Setup\Provisioning; wimguardium-stage adds the script's call to the served answer
-# file's FirstLogon commands, whenever an answer file can be served: yours, or one inside your
-# ISO.
+# file's FirstLogon commands, whenever an answer file can be served: yours, one made from your
+# Winhance configuration, or one inside your ISO.
 stage_on() {
-  [ -n "$(find "$AUTOINSTALL_DIR" -maxdepth 1 -type f -iname '*.xml' 2>/dev/null | head -n1)" ] \
+  [ -n "$(find "$AUTOINSTALL_DIR" -maxdepth 1 -type f \( -iname '*.xml' -o -iname '*.winhance' \) 2>/dev/null | head -n1)" ] \
     || [ -n "$(user_isos)" ]
 }
 # serve_folder FOLDER LINK SWITCH -> link FOLDER into the first-logon payload when the stage's
@@ -240,6 +242,22 @@ build_autounattend_once() {
   run_step "answer file download" autounattend fetch_autounattend
 }
 
+# Answer file from a Winhance configuration (.winhance) in the answer-file folder, made with
+# Winhance's own generator, built from its latest release (winhance-build). Without one, the
+# generator's folder goes.
+build_winhance_once() {
+  local cfgs; mapfile -t cfgs < <(find "$AUTOINSTALL_DIR" -maxdepth 1 -type f -iname '*.winhance' 2>/dev/null | sort)
+  if [ ${#cfgs[@]} -eq 0 ]; then
+    # (The .NET SDK goes too while Winhance is its only user.)
+    { [ -d "$WINHANCE_DIR" ] || [ -d "$DOTNET_DIR" ]; } && { rm -rf "$WINHANCE_DIR" "$DOTNET_DIR"; log "no Winhance configuration: its generator and the .NET SDK removed"; }
+    return 0
+  fi
+  if [ ${#cfgs[@]} -gt 1 ]; then warn "several Winhance configurations in the answer-file folder; using none of them"; return 0; fi
+  if [ -n "${AUTOUNATTEND_URL:-}" ]; then warn "AUTOUNATTEND_URL makes the answer file, so $(basename "${cfgs[0]}") is not used"; return 0; fi
+  run_step "Winhance answer file" winhance /usr/local/bin/winhance-build --state "$WINHANCE_DIR" --dotnet "$DOTNET_DIR" --config "${cfgs[0]}" --out "$AUTOINSTALL_DIR/autounattend.xml" \
+    || warn "no answer file made from $(basename "${cfgs[0]}") this time; the current answer file stays in place"
+}
+
 # Build what is served (WinPE, boot configuration, install share, service settings).
 stage_serve() {
   ( flock 200; /usr/local/bin/wimguardium-stage 2>&1 ) 200>"$CONFIG/.wimguardium-stage.lock"
@@ -248,7 +266,7 @@ stage_serve() {
 }
 media_stamp() { cat "$MEDIA_DIR/.built" 2>/dev/null; find "$ISO_DIR" -maxdepth 1 -type f -iname '*.iso' -printf '%f %s %T@\n' 2>/dev/null | sort; }
 run_builders() {
-  build_autounattend_once; build_ppkg_once; build_drivers_once; build_isos_once
+  build_autounattend_once; build_winhance_once; build_ppkg_once; build_drivers_once; build_isos_once
   stage_firstlogon; stage_serve
   local before; before=$(media_stamp)
   build_media_once
@@ -370,7 +388,9 @@ stop() {
   pkill -TERM -f /usr/local/bin/winmedia-build 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/winject-build 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/ppkg-build 2>/dev/null || true
+  pkill -TERM -f /usr/local/bin/winhance-build 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/iso-import 2>/dev/null || true
+  pkill -TERM -f "$DOTNET_DIR/" 2>/dev/null || true
   pkill -TERM -x dnsmasq 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/wimguardium-proxydhcp 2>/dev/null || true
   pkill -TERM -x smbd 2>/dev/null || true

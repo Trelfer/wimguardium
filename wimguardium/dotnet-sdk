@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# dotnet-sdk -- keep one current .NET SDK for the answer-file generators WIMguardium builds from
+# source (Winhance's). It is the newest release of .NET 11, Microsoft's
+# build, checked against the SHA-512 in Microsoft's release metadata.
+#
+#   dotnet-sdk --dir DIR    -> prints the path of its dotnet
+#
+# Each run (at the update checks) looks up the newest .NET 11 SDK and installs it into
+# DIR/<version>/ when it is newer than the one there, then removes the older one. Programs built
+# with it target .NET 11 and run on any .NET 11 runtime, so an update needs no rebuild. If
+# Microsoft's release list can't be reached, the SDK already there is used.
+#
+# Exit: 0 (path printed); 1 no SDK could be installed.
+set -Eeuo pipefail
+
+LOG_TAG=dotnet
+for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
+  [ -f "$WG_LIB" ] && break; done; . "$WG_LIB"
+
+DIR=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dir) DIR="${2%/}"; shift 2;;
+    *) die "unknown arg: $1";;
+  esac
+done
+[ -n "$DIR" ] || die "--dir is required"
+for t in curl aria2c jq tar sha512sum; do command -v "$t" >/dev/null 2>&1 || die "missing dependency: $t"; done
+
+CHANNEL=11.0
+INDEX=https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json
+case "$(uname -m)" in x86_64) RID=linux-x64;; aarch64) RID=linux-arm64;; *) die "no .NET SDK for $(uname -m)";; esac
+mkdir -p "$DIR"
+work="$DIR/.work"; rm -rf "$work"; mkdir -p "$work"; trap 'rm -rf "$work"' EXIT
+fetch(){ curl -fsSL --proto =https --retry 3 --max-time 60 -o "$2" "$1"; }
+installed(){ find "$DIR" -mindepth 2 -maxdepth 2 -name dotnet -type f -printf '%h\n' 2>/dev/null | xargs -r -n1 basename | sort -V | tail -n1; }
+use(){ printf '%s\n' "$DIR/$1/dotnet"; exit 0; }
+
+have=$(installed)
+v=""; rel=""
+if fetch "$INDEX" "$work/index.json"; then
+  read -r v rel < <(jq -r --arg c "$CHANNEL" '."releases-index"[] | select(."channel-version" == $c) | "\(."latest-sdk") \(."releases.json")"' "$work/index.json") || true
+fi
+if ! [[ "$v" =~ ^11\.0\.[0-9]+$ ]] || [[ "$rel" != https://* ]]; then
+  [ -n "$have" ] || die "Microsoft's .NET release list could not be read, and no .NET SDK is installed yet"
+  warn "Microsoft's .NET release list could not be read; using .NET SDK $have"; use "$have"
+fi
+[ "$have" = "$v" ] && use "$v"
+
+url="" hash=""
+if fetch "$rel" "$work/releases.json"; then
+  read -r url hash < <(jq -r --arg v "$v" --arg rid "$RID" 'first(.releases[].sdks[]? | select(.version == $v) | .files[]
+          | select(.rid == $rid and .name == "dotnet-sdk-\($rid).tar.gz")) // {} | "\(.url // "") \(.hash // "")"' "$work/releases.json") || true
+fi
+ok=0
+if [[ "$url" == https://* ]] && [[ "$hash" =~ ^[0-9a-f]{128}$ ]]; then
+  log "downloading .NET SDK $v${have:+ (replacing $have)}"
+  # Microsoft's CDN can be slow on one connection: aria2 fetches parallel pieces and checks
+  # the SHA-512 itself; it is checked again before unpacking.
+  if aria2c -q -d "$work" -o sdk.tar.gz -x 16 -s 16 -k 16M --file-allocation=none \
+       --allow-overwrite=true --auto-file-renaming=false --connect-timeout=30 --timeout=60 \
+       --max-tries=5 --retry-wait=5 --checksum="sha-512=$hash" "$url" \
+     && echo "$hash  $work/sdk.tar.gz" | sha512sum -c --quiet - >/dev/null 2>&1 \
+     && mkdir -p "$work/sdk" && tar -xzf "$work/sdk.tar.gz" -C "$work/sdk"; then
+    rm -rf "$DIR/$v"; mv "$work/sdk" "$DIR/$v" && ok=1
+  fi
+fi
+if [ "$ok" = 1 ]; then
+  for d in "$DIR"/*/; do [ "$(basename "$d")" = "$v" ] || rm -rf "$d"; done
+  log ".NET SDK $v ready"; use "$v"
+fi
+[ -n "$have" ] || die ".NET SDK $v could not be installed"
+warn ".NET SDK $v could not be installed; using $have"; use "$have"

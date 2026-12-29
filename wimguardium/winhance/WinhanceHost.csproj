@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Winhance's own answer-file generator as a small command-line program, built on Linux from
+       their release source (winhance-build downloads it and passes its folder as WinhanceSrc;
+       nothing of Winhance is stored in this repository). Their Core and Infrastructure projects
+       build as they are, with infrastructure/Directory.Build.targets placed beside the latter. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows10.0.19041.0</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(WinhanceSrc)/src/Winhance.Infrastructure/Winhance.Infrastructure.csproj" />
+    <!-- Their text, next to the program as their app ships it (Localization\*.json). -->
+    <Content Include="$(WinhanceSrc)/src/Winhance.Core/Features/Common/Localization/*.json" Link="Localization/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

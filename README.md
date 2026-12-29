@@ -32,6 +32,7 @@ This is the network boot Microsoft documents in [Configure a PXE server to load 
 ## Supported integrations
 
 - **[Schneegans unattend generator](https://schneegans.de/windows/unattend-generator/).** Paste the generator link instead of supplying a file: the container builds your answer file and keeps it in step with your settings. See [Answer file from a Schneegans generator link](docs/answer-file.md#answer-file-from-a-schneegans-generator-link).
+- **[Winhance](https://github.com/memstechtips/Winhance).** Put your Winhance configuration (`.winhance`) in the answer-file folder: the container makes the answer file from it with Winhance's own generator, built from its latest release, and keeps it current. See [Answer file from a Winhance configuration](docs/answer-file.md#answer-file-from-a-winhance-configuration).
 - **[OSDCloud](https://github.com/OSDeploy/OSD).** Network-boot an OSDCloud ISO with Secure Boot on, and it deploys as it would from a USB stick. See [Example: OSDCloud](docs/own-iso.md#example-osdcloud).
 - **[ImmyBot](https://www.immy.bot).** Put its provisioning package in the provisioning folder and each device hands itself to ImmyBot after the build: the recommended route for multi-tenant. See [ImmyBot](docs/immybot.md).
 - **[Office Customization Tool](https://config.office.com/deploymentsettings).** Put its configuration file in the software folder and Microsoft 365 Apps installs during the build. See [Your software](docs/software.md#your-software).
@@ -85,7 +86,7 @@ Everything is set with environment variables (`-e NAME=value`); there is no web 
 | Container path | Contents |
 |---|---|
 | `/config` | Everything the container keeps; allow about 25 GB. On start its files are given to `PUID:PGID` |
-| `/config/autoinstall` | Your answer file (`autounattend.xml`). See [the answer file](docs/answer-file.md) |
+| `/config/autoinstall` | Your answer file (`autounattend.xml`), or your Winhance configuration (`.winhance`). See [the answer file](docs/answer-file.md) |
 | `/config/software` | Your software: `software.txt` and installer files for the first-logon stage. See [your software](docs/software.md#your-software) |
 | `/config/provisioning` | Provisioning packages applied at the end of the build: yours, plus `entra-enrollment.ppkg` when `PROVISIONING_PACKAGE=true`. See [provisioning packages](docs/provisioning.md) |
 | `/config/iso-images` | Your ISOs, imported: what is served from each, with a fast install image, and the record `imports.json`. See [how an ISO is imported](docs/own-iso.md#how-an-iso-is-imported) |
@@ -142,6 +143,8 @@ The first-logon stage uses these projects at build time (none of their code is i
 - [LSUClient](https://github.com/jantari/LSUClient), jantari, MIT: Lenovo updates.
 - [Get-MSStoreInstaller](https://www.powershellgallery.com/packages/Get-MSStoreInstaller), MIT: Microsoft Store download links.
 - [OEMScout](https://github.com/consigcody94/OEMScout), consigcody94, MIT: the approach for the vendor support checks.
+
+A Winhance configuration becomes an answer file through [Winhance](https://github.com/memstechtips/Winhance), Marco du Plessis, [PolyForm Shield 1.0.0](https://github.com/memstechtips/Winhance/blob/main/LICENSE): the container downloads its release source and builds its generator when you use one. None of Winhance is in this repository or the image.
 
 The logo ([brand files and guide](brand/)): feather icon made by [Lorc](https://lorcblog.blogspot.com), [game-icons.net](https://game-icons.net/1x1/lorc/feather.html), [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), modified; shield from [Lucide](https://lucide.dev), ISC, modified; letters from [Noto Sans](https://notofonts.github.io), SIL Open Font License 1.1.
 
