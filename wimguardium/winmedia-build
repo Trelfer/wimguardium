@@ -76,16 +76,15 @@ release_from_build(){ case "$1" in
   *) echo "$1";; esac; }
 
 # ----------------------------------------------------------------- 1. catalog
-# Dynamic Windows Update endpoint first (serves the current release), static MCT
-# fwlink as fallback (frozen; last-resort). Returns products.xml path in $XML.
+# Microsoft's Windows Update endpoint serves the current release's catalog. Without it there is
+# no catalog: the build stops and the current Windows files stay. Returns products.xml path in $XML.
 fetch_catalog(){
-  local cab="$WORK/products.cab" xml="$WORK/products.xml" url="" resp="" root="" obj="" digest="" via=dynamic
+  local cab="$WORK/products.cab" xml="$WORK/products.xml" url="" resp="" root="" obj="" digest=""
   rm -f "$cab" "$xml"
-  # The catalog lists every ESD's SHA-256, so it is trusted only once verified. The dynamic one
-  # downloads over plain HTTP from Microsoft's CDN: its SHA-256 must match the digest the
-  # (pinned) endpoint returned, and its Authenticode signature (appended to the cab) must chain
-  # to the pinned Microsoft Root CA 2011. The static fwlink's catalog is unsigned and is taken
-  # over HTTPS only (redirects included); a signature on it, if it has one, must verify too.
+  # The catalog lists every ESD's SHA-256, so it is trusted only once verified. It downloads
+  # over plain HTTP from Microsoft's CDN: its SHA-256 must match the digest the (pinned)
+  # endpoint returned, and its Authenticode signature (appended to the cab) must chain to the
+  # pinned Microsoft Root CA 2011.
   root=$(resolve_ms_root) || die "pinned Microsoft Root CA 2011 not found/valid at $MSROOT -- cannot verify the catalog"
   # Dynamic: the endpoint ignores the requested version and returns the current cab.
   local body='{"Products":"PN=Windows.Products.Cab.amd64&V=26300.0.0.0","DeviceAttributes":"DUScan=1;OSVersion=10.0.26300.1"}'
@@ -97,24 +96,16 @@ fetch_catalog(){
   obj=$(printf '%s' "$resp" | tr '{' '\n' | grep '"FileName":"products.cab"' | head -n1) || obj=""
   url=$(printf '%s' "$obj" | grep -oE '"Url":"[^"]+"' | sed -E 's/^"Url":"//; s/"$//') || url=""
   digest=$(printf '%s' "$obj" | grep -oE '"Digest":"[^"]+"' | sed -E 's/^"Digest":"//; s/"$//') || digest=""
-  if [ -n "$url" ] && [ -n "$digest" ] && curl -fsSL --max-time 180 -A "$UA" -o "$cab" "$url" 2>/dev/null; then
-    [ "$(openssl dgst -sha256 -binary "$cab" | base64)" = "$digest" ] \
-      || die "catalog does not match the SHA-256 Microsoft's update service gave for it; not used"
-    log "catalog: dynamic Windows Update (endpoint verified via Microsoft Root CA 2011, catalog SHA-256 matched)"
-  else
-    log "catalog: dynamic lookup unavailable; falling back to the static MCT fwlink (likely an OLDER release)"
-    via=fwlink
-    curl -fsSL --proto =https --proto-redir =https --max-time 180 -A "$UA" -o "$cab" 'https://go.microsoft.com/fwlink/?LinkId=2156292' \
-      || die "catalog download failed"
-  fi
+  [ -n "$url" ] && [ -n "$digest" ] \
+    || die "Microsoft's update service could not be reached or named no catalog; try again at the next check"
+  curl -fsSL --max-time 180 -A "$UA" -o "$cab" "$url" 2>/dev/null || die "catalog download failed"
+  [ "$(openssl dgst -sha256 -binary "$cab" | base64)" = "$digest" ] \
+    || die "catalog does not match the SHA-256 Microsoft's update service gave for it; not used"
+  log "catalog: Windows Update (endpoint verified via Microsoft Root CA 2011, catalog SHA-256 matched)"
   head -c4 "$cab" | grep -q 'MSCF' || die "catalog is not a .cab"
-  if osslsigncode verify -in "$cab" -CAfile "$root" >/dev/null 2>&1; then
-    log "catalog: Microsoft signature verified"
-  elif [ "$via" = fwlink ] && [[ "$(osslsigncode verify -in "$cab" 2>&1 || true)" == *"No signature found"* ]]; then
-    log "catalog: unsigned (as the static fwlink's catalog is); taken over HTTPS from Microsoft only"
-  else
-    die "catalog's signature does not verify to Microsoft Root CA 2011; not used"
-  fi
+  osslsigncode verify -in "$cab" -CAfile "$root" >/dev/null 2>&1 \
+    || die "catalog's signature does not verify to Microsoft Root CA 2011; not used"
+  log "catalog: Microsoft signature verified"
   # cabextract reads only the cabinet, so it reports the signature after it as "extra bytes".
   ( cd "$WORK" && cabextract -q -F products.xml "$cab" 2>&1 >/dev/null | { grep -v 'extra bytes at end of file' >&2 || true; }; exit "${PIPESTATUS[0]}" ) \
     || die "cabextract failed"

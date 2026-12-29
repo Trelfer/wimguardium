@@ -148,7 +148,7 @@ jobs:
             --out "$RUNNER_TEMP/out" --work "$RUNNER_TEMP/work" \
             --ms-root wimguardium/ms-root-2011.pem --dry-run 2>&1 | tee "$RUNNER_TEMP/dry.log"
           grep -q "endpoint verified via Microsoft Root CA 2011" "$RUNNER_TEMP/dry.log" \
-            || { echo "::error::dynamic catalog not verified (fell back to the static fwlink?)"; exit 1; }
+            || { echo "::error::catalog endpoint not verified via Microsoft Root CA 2011"; exit 1; }
           grep -q "dry-run: would build" "$RUNNER_TEMP/dry.log" \
             || { echo "::error::builder did not resolve a Windows 11 build to make"; exit 1; }
           grep -q "media: consumer (CLIENTCONSUMER_RET)" "$RUNNER_TEMP/dry.log" \
