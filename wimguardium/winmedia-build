@@ -15,13 +15,15 @@
 #                    their variants). Changing it rebuilds.
 #   --lang CODE      media language (default: en-us)
 #   --work DIR       scratch dir for the download (default: <out>.work; same filesystem as --out)
-#   --ms-root PEM    Microsoft Root CA 2011 (verifies the dynamic catalog endpoint)
+#   --ms-root PEM    Microsoft Root CA 2011 (pinned: verifies the catalog endpoint and the
+#                    catalog's signature)
 #   --force          rebuild even if the media folder is current
 #   --keep-esd       keep the downloaded ESD in --work (default: delete after the build)
 #   --dry-run        resolve + decide only; download/build nothing
 #
 # <out>/.built records "<release> <build.ubr> <media>" of what the folder holds.
-# Deps: curl, aria2c, cabextract, xmlstarlet, wimlib-imagex (wimtools), sha1sum/sha256sum.
+# Deps: curl, aria2c, cabextract, xmlstarlet, wimlib-imagex (wimtools), sha1sum/sha256sum,
+# openssl, osslsigncode.
 set -Eeuo pipefail
 
 # ----------------------------------------------------------------- args
@@ -77,28 +79,45 @@ release_from_build(){ case "$1" in
 # Dynamic Windows Update endpoint first (serves the current release), static MCT
 # fwlink as fallback (frozen; last-resort). Returns products.xml path in $XML.
 fetch_catalog(){
-  local cab="$WORK/products.cab" xml="$WORK/products.xml" url="" resp="" root=""
+  local cab="$WORK/products.cab" xml="$WORK/products.xml" url="" resp="" root="" obj="" digest="" via=dynamic
   rm -f "$cab" "$xml"
+  # The catalog lists every ESD's SHA-256, so it is trusted only once verified. The dynamic one
+  # downloads over plain HTTP from Microsoft's CDN: its SHA-256 must match the digest the
+  # (pinned) endpoint returned, and its Authenticode signature (appended to the cab) must chain
+  # to the pinned Microsoft Root CA 2011. The static fwlink's catalog is unsigned and is taken
+  # over HTTPS only (redirects included); a signature on it, if it has one, must verify too.
+  root=$(resolve_ms_root) || die "pinned Microsoft Root CA 2011 not found/valid at $MSROOT -- cannot verify the catalog"
   # Dynamic: the endpoint ignores the requested version and returns the current cab.
   local body='{"Products":"PN=Windows.Products.Cab.amd64&V=26300.0.0.0","DeviceAttributes":"DUScan=1;OSVersion=10.0.26300.1"}'
-  if root=$(resolve_ms_root); then
-    resp=$(curl -fsS --cacert "$root" --max-time 30 -H 'Content-Type: application/json' -H 'Accept: */*' \
-           -d "$body" 'https://fe3.delivery.mp.microsoft.com/UpdateMetadataService/updates/search/v1/bydeviceinfo' 2>/dev/null) || resp=""
-    # The products.cab Url is a GUID download path (it does NOT contain "products.cab").
-    # Scope to the FileLocation object that names products.cab, then take its Url.
-    url=$(printf '%s' "$resp" | tr '{' '\n' | grep '"FileName":"products.cab"' \
-          | grep -oE '"Url":"[^"]+"' | head -n1 | sed -E 's/^"Url":"//; s/"$//') || url=""
-  else
-    warn "pinned Microsoft Root CA 2011 not found/valid at $MSROOT -- cannot verify the dynamic catalog endpoint"
-  fi
-  if [ -n "$url" ] && curl -fsSL --max-time 180 -A "$UA" -o "$cab" "$url" 2>/dev/null; then
-    log "catalog: dynamic Windows Update (endpoint verified via Microsoft Root CA 2011)"
+  resp=$(curl -fsS --cacert "$root" --max-time 30 -H 'Content-Type: application/json' -H 'Accept: */*' \
+         -d "$body" 'https://fe3.delivery.mp.microsoft.com/UpdateMetadataService/updates/search/v1/bydeviceinfo' 2>/dev/null) || resp=""
+  # The products.cab Url is a GUID download path (it does NOT contain "products.cab").
+  # Scope to the FileLocation object that names products.cab, then take its Url and Digest
+  # (base64 SHA-256).
+  obj=$(printf '%s' "$resp" | tr '{' '\n' | grep '"FileName":"products.cab"' | head -n1) || obj=""
+  url=$(printf '%s' "$obj" | grep -oE '"Url":"[^"]+"' | sed -E 's/^"Url":"//; s/"$//') || url=""
+  digest=$(printf '%s' "$obj" | grep -oE '"Digest":"[^"]+"' | sed -E 's/^"Digest":"//; s/"$//') || digest=""
+  if [ -n "$url" ] && [ -n "$digest" ] && curl -fsSL --max-time 180 -A "$UA" -o "$cab" "$url" 2>/dev/null; then
+    [ "$(openssl dgst -sha256 -binary "$cab" | base64)" = "$digest" ] \
+      || die "catalog does not match the SHA-256 Microsoft's update service gave for it; not used"
+    log "catalog: dynamic Windows Update (endpoint verified via Microsoft Root CA 2011, catalog SHA-256 matched)"
   else
     log "catalog: dynamic lookup unavailable; falling back to the static MCT fwlink (likely an OLDER release)"
-    curl -fsSL --max-time 180 -A "$UA" -o "$cab" 'https://go.microsoft.com/fwlink/?LinkId=2156292' || die "catalog download failed"
+    via=fwlink
+    curl -fsSL --proto =https --proto-redir =https --max-time 180 -A "$UA" -o "$cab" 'https://go.microsoft.com/fwlink/?LinkId=2156292' \
+      || die "catalog download failed"
   fi
   head -c4 "$cab" | grep -q 'MSCF' || die "catalog is not a .cab"
-  ( cd "$WORK" && cabextract -q -F products.xml "$cab" >/dev/null ) || die "cabextract failed"
+  if osslsigncode verify -in "$cab" -CAfile "$root" >/dev/null 2>&1; then
+    log "catalog: Microsoft signature verified"
+  elif [ "$via" = fwlink ] && [[ "$(osslsigncode verify -in "$cab" 2>&1 || true)" == *"No signature found"* ]]; then
+    log "catalog: unsigned (as the static fwlink's catalog is); taken over HTTPS from Microsoft only"
+  else
+    die "catalog's signature does not verify to Microsoft Root CA 2011; not used"
+  fi
+  # cabextract reads only the cabinet, so it reports the signature after it as "extra bytes".
+  ( cd "$WORK" && cabextract -q -F products.xml "$cab" 2>&1 >/dev/null | { grep -v 'extra bytes at end of file' >&2 || true; }; exit "${PIPESTATUS[0]}" ) \
+    || die "cabextract failed"
   [ -s "$xml" ] || die "no products.xml in catalog"
   XML="$xml"
 }

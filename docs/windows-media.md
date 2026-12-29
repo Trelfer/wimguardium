@@ -6,6 +6,8 @@ The container keeps the files a network install needs from the current Windows 1
 
 It asks Microsoft's own Windows Update catalog for the current Windows 11 ESD, downloads it, verifies its SHA-256, and takes out what the install needs, entirely in userspace with `wimlib`: the UEFI boot files, `boot.wim` (Windows PE and Windows Setup) and `install.wim`. They go to `/config/windows`, which is replaced whole when Microsoft ships a newer build. The files are *unmodified* Microsoft files; you are responsible for your own Windows licensing.
 
+**The catalog is verified before it's trusted**, since it is where each ESD's SHA-256 comes from. Microsoft's update service, reached over HTTPS pinned to Microsoft Root Certificate Authority 2011, gives the catalog's address and SHA-256. The catalog itself downloads over plain HTTP from Microsoft's CDN, so the container checks it against that SHA-256 and checks Microsoft's signature on it, which must chain to the same root. If either check fails, the catalog isn't used and the current Windows files stay in place.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `WINDOWS_MEDIA` | `consumer` | `consumer`: Microsoft's consumer media (Home, Pro, Education, and their N and other variants). `enterprise`: Microsoft's business media (Enterprise, Pro, Education, and their variants). Changing it downloads the other media |
