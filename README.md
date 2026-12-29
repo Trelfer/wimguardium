@@ -83,6 +83,7 @@ Everything is set with environment variables (`-e NAME=value`); there is no web 
 | `/config/autoinstall` | Your answer file (`autounattend.xml`). See [the answer file](docs/answer-file.md) |
 | `/config/software` | Your software: `software.txt` and installer files for the first-logon stage. See [your software](docs/software.md#your-software) |
 | `/config/provisioning` | Provisioning packages applied at the end of the build: yours, plus `entra-enrollment.ppkg` when `PROVISIONING_PACKAGE=true`. See [provisioning packages](docs/provisioning.md) |
+| `/config/iso-images` | Your ISOs, imported: what is served from each, with a fast install image, and the record `imports.json`. See [how an ISO is imported](docs/own-iso.md#how-an-iso-is-imported) |
 | `/config/injection` | `intel/`: the Intel storage drivers the container downloads. `custom/`: your own WinPE drivers and `$OEM$` files. See [drivers](docs/drivers.md) |
 | `/config/entra` | The enrollment package's stored sign-in (secret) |
 | `/config/boot-fallback` | Devices given the fallback boot manager automatically |

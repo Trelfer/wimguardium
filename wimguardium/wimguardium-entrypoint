@@ -37,6 +37,7 @@ for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/li
 CONFIG=/config
 ISO_DIR=/iso
 MEDIA_DIR="$CONFIG/windows"              # the built Windows files (winmedia-build)
+ISO_IMAGES="$CONFIG/iso-images"          # your ISOs, imported: what is served from each (iso-import)
 DRIVERS_OUT="$CONFIG/injection/intel"    # the Intel RST/VMD drivers (winject-build)
 INJECT_SRC="$CONFIG/injection/custom"    # your WinPE drivers and custom files
 PROVISIONING_DIR="$CONFIG/provisioning"  # provisioning packages: yours, and the enrollment package
@@ -138,6 +139,15 @@ build_media_once() {
     || warn "Windows build failed; leaving the current Windows files in place"
 }
 
+# Your ISOs, imported (iso-import): what is served from each is copied out once, with its
+# install image repacked to LZX when it is LZMS (an install.esd, Tiny11's image) or split, so
+# devices install from it quickly. Done before serving; an ISO is served from its import only.
+# A removed ISO's import goes; the record is /config/iso-images/imports.json.
+build_isos_once() {
+  run_step "ISO import" iso-import /usr/local/bin/iso-import --iso-dir "$ISO_DIR" --out "$ISO_IMAGES" \
+    || warn "an ISO could not be imported (see $ISO_IMAGES/imports.json); it is tried again at the next check"
+}
+
 # The enrollment package: kept current in the provisioning folder while PROVISIONING_PACKAGE
 # is on, and removed from it when it's off.
 prov_on() { setting_bool PROVISIONING_PACKAGE false; }
@@ -234,7 +244,8 @@ stage_serve() {
 }
 media_stamp() { cat "$MEDIA_DIR/.built" 2>/dev/null; find "$ISO_DIR" -maxdepth 1 -type f -iname '*.iso' -printf '%f %s %T@\n' 2>/dev/null | sort; }
 run_builders() {
-  build_autounattend_once; build_ppkg_once; build_drivers_once; stage_firstlogon; stage_serve
+  build_autounattend_once; build_ppkg_once; build_drivers_once; build_isos_once
+  stage_firstlogon; stage_serve
   local before; before=$(media_stamp)
   build_media_once
   [ "$(media_stamp)" = "$before" ] || stage_serve
@@ -355,6 +366,7 @@ stop() {
   pkill -TERM -f /usr/local/bin/winmedia-build 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/winject-build 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/ppkg-build 2>/dev/null || true
+  pkill -TERM -f /usr/local/bin/iso-import 2>/dev/null || true
   pkill -TERM -x dnsmasq 2>/dev/null || true
   pkill -TERM -f /usr/local/bin/wimguardium-proxydhcp 2>/dev/null || true
   pkill -TERM -x smbd 2>/dev/null || true

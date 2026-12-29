@@ -9,6 +9,15 @@ Put one `.iso` in the `/iso` folder and the container serves it instead of the f
 
 Network boot itself is the same for both: proxy DHCP, Microsoft's signed boot managers with the [Secure Boot fallback](boot-managers.md), and the [menu or zero-touch](../README.md#environment-variables) start.
 
+## How an ISO is imported
+
+The ISO folder is an import source. At start and at each update check, before anything is served, the container imports every ISO in it into `/config/iso-images/`. It copies out only what WIMguardium serves: the boot files, the install image, and the ISO's own answer file and `$OEM$` files if it has them. Devices are served from that import. The ISO itself is never changed and stays the source of its import.
+
+- **The fastest install image.** The image's format is read from its header inside the ISO before anything is copied. An image in Windows' high-ratio LZMS format (an `install.esd`, or one exported with DISM's `/Compress:recovery`, as Tiny11 does) is repacked to LZX, the format of Microsoft's own `install.wim`. It holds the same Windows images, and every device unpacks it much faster over the network. A split image (`install.swm`, `install2.swm`, …) is joined into one `install.wim` the same way. Any other image is copied as it is. Repacking takes a few minutes of the server's CPU, once per ISO, and about twice the image's size in free space while it runs.
+- **A record of every ISO.** `/config/iso-images/imports.json` lists each ISO with its SHA-256, whether it was imported or failed (and why), and what was done to its install image. An ISO is checked again only when its name, size or time changes. A renamed or copied ISO with the same content uses the existing import.
+- **The folder stays in step.** A new or changed ISO is imported. A removed ISO's import is deleted. An ISO that failed to import (unreadable, not 64-bit UEFI media, not enough free space) is tried again at the next check, and until then the container keeps serving what it served before.
+- **Disk space.** An import takes about the ISO's size, a little more when its image was repacked, since LZX is less compact than LZMS. The install share links to it rather than holding a second copy.
+
 ## Example: OSDCloud
 
 [OSDCloud](https://www.osdcloud.com) (David Segura / Recast Software) builds a WinPE that downloads Windows from Microsoft and deploys it with the OEM's driver pack, Autopilot settings and more. You don't need it to use WIMguardium, but if you deploy with OSDCloud, WIMguardium can network-boot it with Secure Boot on:

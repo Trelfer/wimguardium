@@ -34,6 +34,7 @@ umask 022
 CONFIG=/config
 ISO_DIR=/iso
 MEDIA_DIR="$CONFIG/windows"                # the built Windows files (winmedia-build)
+ISO_IMAGES="$CONFIG/iso-images"            # your ISOs, imported: what is served from each (iso-import)
 SERVE="$CONFIG/serve"
 TFTP="$SERVE/tftp"; SHARE="$SERVE/share"; BASE="$SERVE/base"; WORK="$SERVE/work"
 INTEL_DRIVERS="$CONFIG/injection/intel"       # the Intel RST/VMD drivers (winject-build)
@@ -80,27 +81,25 @@ case ${#isos[@]} in
   0) [ -f "$MEDIA_DIR/.built" ] || { log "no Windows files yet (the builder is still at work, or put an ISO in the ISO folder); nothing to serve"; exit 3; }
      read -r m_rel m_bu m_media < "$MEDIA_DIR/.built"
      src_label="Windows 11 $m_rel (build $m_bu, $m_media media)"
+     src_dir="$MEDIA_DIR"
      src_stamp="media $(cat "$MEDIA_DIR/.built")" ;;
-  1) iso="${isos[0]}"; src_label=$(basename "$iso")
-     src_stamp="iso $(stat -c '%n %s %Y' "$iso")" ;;
+  1) # Served from its import (iso-import: its files, in lower case, with a fast install image).
+     iso="${isos[0]}"; src_label=$(basename "$iso")
+     imp=$(jq -r --arg f "$src_label" --argjson s "$(stat -c %s "$iso")" --argjson m "$(stat -c %Y "$iso")" \
+       'first(.isos[] | select(.file == $f and .size == $s and .modified == $m and .status == "imported")) | "\(.id) \(.sha256)"' \
+       "$ISO_IMAGES/imports.json" 2>/dev/null) || imp=""
+     [ -n "$imp" ] || { log "$src_label is not imported yet (see $ISO_IMAGES/imports.json); serving what was served before"; exit 3; }
+     src_dir="$ISO_IMAGES/${imp%% *}"
+     src_stamp="iso ${imp#* }" ;;
   *) log "several ISOs in the ISO folder; keep only the one to serve"; exit 3 ;;
 esac
 src_stamp="$src_stamp, layout $BASE_LAYOUT"
-# media_get DEST PATH...: copy files (wildcards allowed) out of the media, keeping their paths.
-# Paths are matched and written in lower case: Microsoft's retail media is lower case, but
-# ADK-built WinPE media (OSDCloud, MakeWinPEMedia) has EFI/Boot/bootx64.efi, Boot/boot.sdi, ...
+# media_get DEST PATH...: copy files (wildcards allowed) out of the media, keeping their paths
+# (all lower case, in the built files and in an import).
 media_get(){
-  local dest="$1" p f l; shift
-  if [ -n "$iso" ]; then
-    7z x -y -ssc- -bso0 -bse0 -bsp0 -o"$dest.x" "$iso" "$@" >/dev/null 2>&1
-    if [ -d "$dest.x" ]; then
-      (cd "$dest.x" && find . -type f) | while IFS= read -r f; do
-        l=$(printf '%s' "$f" | tr '[:upper:]' '[:lower:]')
-        mkdir -p "$dest/$(dirname "$l")" && mv -f "$dest.x/$f" "$dest/$l"
-      done
-      rm -rf "$dest.x"
-    fi
-  else for p in "$@"; do (cd "$MEDIA_DIR" && cp --parents -r $p "$dest/") 2>/dev/null; done; fi
+  local dest="$1" p; shift
+  mkdir -p "$dest"
+  for p in "$@"; do (cd "$src_dir" && cp --parents -r $p "$dest/") 2>/dev/null; done
   true
 }
 
@@ -137,7 +136,6 @@ extract_base(){
   local new="$SERVE/base.new" bi era f
   rm -rf "$new"; mkdir -p "$new"
   log "reading $src_label"
-  mkdir -p "$new/iso"
   media_get "$new/iso" efi/boot/bootx64.efi efi/microsoft/boot/bcd 'efi/microsoft/boot/fonts/*' boot/boot.sdi sources/boot.wim
   for f in efi/boot/bootx64.efi efi/microsoft/boot/bcd boot/boot.sdi sources/boot.wim; do
     [ -f "$new/iso/$f" ] || { rm -rf "$new"; die "$src_label has no $f; it is not 64-bit UEFI Windows media"; }
@@ -166,17 +164,11 @@ extract_base(){
     else log "boot manager signed for the $era certificates: not in this media"; fi
   done
   # The install image goes straight into the share, swapped in below: linked to the built
-  # one (no second copy), or copied out of your ISO.
+  # one or your ISO's import (no second copy).
   rm -rf "$SHARE/sources.new"; mkdir -p "$SHARE/sources.new"
-  if [ -n "$iso" ]; then
-    log "copying the install image to the share (several GB, if the ISO has one)"
-    media_get "$SHARE/sources.new" 'sources/install.*'
-    mv "$SHARE/sources.new/sources/"* "$SHARE/sources.new/" 2>/dev/null; rmdir "$SHARE/sources.new/sources" 2>/dev/null
-  else
-    for f in "$MEDIA_DIR"/sources/install.*; do
-      [ -f "$f" ] && { ln "$f" "$SHARE/sources.new/" 2>/dev/null || cp "$f" "$SHARE/sources.new/"; }
-    done
-  fi
+  for f in "$src_dir"/sources/install.*; do
+    [ -f "$f" ] && { ln "$f" "$SHARE/sources.new/" 2>/dev/null || cp "$f" "$SHARE/sources.new/"; }
+  done
   if [ -z "$(ls "$SHARE/sources.new" 2>/dev/null)" ]; then
     [ -n "$iso" ] || { rm -rf "$new" "$SHARE/sources.new"; die "$src_label has no sources/install.wim"; }
     # No install image: a WinPE with a deployment of its own (OSDCloud, for example). Its

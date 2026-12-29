@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# iso-import -- import the ISOs in the ISO folder: what WIMguardium serves from each is copied
+# out once, laid out like the built Windows files, with its install image in the format that
+# installs fastest. The ISOs themselves are never changed; they stay the source of each import.
+#
+#   iso-import --iso-dir DIR --out DIR
+#
+# Each ISO is known by its SHA-256 (worked out again only when its name, size or time changes),
+# and imported into <out>/<first 16 hex digits of it>/, in lower case:
+#   efi/boot/bootx64.efi, efi/microsoft/boot/bcd, efi/microsoft/boot/fonts/, boot/boot.sdi,
+#   sources/boot.wim       the boot files
+#   sources/install.wim    the install image. One in Windows' high-ratio LZMS format (an
+#                          install.esd, or an image exported with DISM's /Compress:recovery, as
+#                          Tiny11 does) or split (install.swm, install2.swm, ...) is repacked to
+#                          one LZX install.wim, the format of Microsoft's own install.wim: the same
+#                          Windows images, which devices unpack much faster. Any other is kept as
+#                          it is. None: a WinPE with a deployment of its own.
+#   autounattend.xml, sources/$oem$/   the ISO's own answer file and Setup files, if any
+# The format is read from the image's header inside the ISO, so nothing is copied to decide.
+#
+# The record, <out>/imports.json, has an entry per ISO: file, size, modified, sha256, status
+# (imported | failed), id (its folder), image (what was done to it), error, imported (when),
+# layout. A removed ISO takes its import with it; a new or changed one is imported; a failed one
+# is tried again at the next run. Two ISOs with the same content share one import.
+#
+# Exit: 0 every ISO is imported; 1 one or more failed (the record and the log say why).
+set -Eeuo pipefail
+
+LOG_TAG=iso-import
+for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
+  [ -f "$WG_LIB" ] && break; done; . "$WG_LIB"
+
+ISO_DIR=""; OUT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --iso-dir) ISO_DIR="${2%/}"; shift 2;;
+    --out)     OUT="${2%/}"; shift 2;;
+    *) die "unknown arg: $1";;
+  esac
+done
+[ -n "$ISO_DIR" ] && [ -n "$OUT" ] || die "--iso-dir and --out are required"
+for t in 7z wimlib-imagex jq sha256sum od; do command -v "$t" >/dev/null 2>&1 || die "missing dependency: $t"; done
+LAYOUT=1   # bump when what an import holds changes: every ISO is imported again
+RECORD="$OUT/imports.json"; WORKDIR="$OUT/.work"
+mkdir -p "$OUT"; trap 'rm -rf "$WORKDIR"' EXIT
+[ -s "$RECORD" ] && jq -e '.isos | type == "array"' "$RECORD" >/dev/null 2>&1 || echo '{"isos":[]}' > "$RECORD"
+
+# import ISO ID -> <out>/ID from ISO; sets DESC (what was done to the image), or ERR and fails.
+import(){
+  local iso="$1" id="$2" x="$WORKDIR/x" m="$WORKDIR/m" f l img hdr fl comp need free
+  local -a parts ref
+  rm -rf "$WORKDIR"; mkdir -p "$x" "$m"
+  7z x -y -ssc- -bso0 -bse0 -bsp0 -o"$x" "$iso" efi/boot/bootx64.efi efi/microsoft/boot/bcd 'efi/microsoft/boot/fonts/*' \
+    boot/boot.sdi sources/boot.wim autounattend.xml 'sources/$oem$' >/dev/null 2>&1 || { ERR="could not read the ISO"; return 1; }
+  (cd "$x" && find . -type f) | while IFS= read -r f; do
+    l=$(printf '%s' "$f" | tr '[:upper:]' '[:lower:]'); mkdir -p "$m/$(dirname "$l")" && mv -f "$x/$f" "$m/$l"
+  done
+  rm -rf "$x"; mkdir -p "$x"
+  for f in efi/boot/bootx64.efi efi/microsoft/boot/bcd boot/boot.sdi sources/boot.wim; do
+    [ -f "$m/$f" ] || { ERR="not 64-bit UEFI Windows media (no $f)"; return 1; }
+  done
+  # The install image: install.wim, .esd or a split install.swm (+ install2.swm, ...).
+  mapfile -t parts < <(7z l -ba -slt "$iso" 2>/dev/null | sed -n 's/^Path = //p' | grep -iE '^sources[/\\]install([0-9]*\.swm|\.wim|\.esd)$' | sort)
+  img=""; for f in "${parts[@]}"; do [[ "${f,,}" =~ install\.(wim|esd|swm)$ ]] && { img="$f"; break; }; done
+  if [ -z "$img" ]; then DESC="none (a WinPE with a deployment of its own)"
+  else
+    # Its header (the first 24 bytes; 7z stops when they've been read): "MSWIM", then the flags at 16.
+    hdr=$(7z x -so "$iso" "$img" 2>/dev/null | head -c 24 | od -An -tx1 | tr -d ' \n') || true
+    [ "${hdr:0:10}" = 4d5357494d ] || { ERR="$(basename "$img") is not a Windows image file"; return 1; }
+    fl=$(( 16#${hdr:38:2}${hdr:36:2}${hdr:34:2}${hdr:32:2} ))
+    if   (( ! (fl & 0x2) )); then comp=none
+    elif (( fl & 0x80000 )); then comp=LZMS
+    elif (( fl & 0x40000 )); then comp=LZX
+    elif (( fl & 0x20000 )); then comp=XPRESS
+    else comp=unknown; fi
+    need=$(7z l -ba -slt "$iso" "${parts[@]}" 2>/dev/null | awk '/^Size = / {s += $3} END {printf "%d", s / 1024}')
+    [[ "${img,,}" == *.swm ]] || [ "$comp" = LZMS ] && need=$(( need * 2 ))
+    free=$(df -Pk "$OUT" | awk 'NR == 2 {print $4}')
+    [ "${free:-0}" -gt "$need" ] || { ERR="not enough free space ($(( need / 1048576 + 1 )) GB needed)"; return 1; }
+    7z x -y -ssc- -bso0 -bse0 -bsp0 -o"$x" "$iso" "${parts[@]}" >/dev/null 2>&1 || { ERR="could not read $(basename "$img")"; return 1; }
+    mkdir -p "$m/sources"; f="$x/$img"
+    if [[ "${img,,}" == *.swm ]] || [ "$comp" = LZMS ]; then
+      log "$(basename "$iso"): $(basename "$img") is $([[ "${img,,}" == *.swm ]] && echo "split ($comp)" || echo "LZMS, slow to install"); repacking it to one LZX install.wim"
+      ref=(); [[ "${img,,}" == *.swm ]] && ref=(--ref="$(dirname "$f")/*.[sS][wW][mM]")
+      wimlib-imagex export "$f" all "$m/sources/install.wim" --compress=LZX "${ref[@]}" >/dev/null 2>&1 \
+        && wimlib-imagex verify "$m/sources/install.wim" >/dev/null 2>&1 || { ERR="repacking $(basename "$img") failed"; return 1; }
+      DESC="install.wim, LZX, repacked from $([[ "${img,,}" == *.swm ]] && echo "a split $comp image" || echo "$comp") ($(( $(du -sb "$x" | cut -f1) / 1048576 )) MB -> $(( $(stat -c %s "$m/sources/install.wim") / 1048576 )) MB)"
+    else
+      mv "$f" "$m/sources/$(basename "$img" | tr '[:upper:]' '[:lower:]')"
+      DESC="$(basename "$img" | tr '[:upper:]' '[:lower:]'), $comp, as it is"
+    fi
+  fi
+  rm -rf "$x"
+  echo "$LAYOUT" > "$m/.layout"
+  swap_dir "$m" "$OUT/$id"
+}
+
+entries=()
+mapfile -t isos < <(find "$ISO_DIR" -maxdepth 1 -type f -iname '*.iso' 2>/dev/null | sort)
+rc=0
+for iso in "${isos[@]}"; do
+  name=$(basename "$iso"); size=$(stat -c %s "$iso"); mod=$(stat -c %Y "$iso")
+  prev=$(jq -c --arg f "$name" 'first(.isos[] | select(.file == $f)) // {}' "$RECORD")
+  same=$(jq -r --argjson s "$size" --argjson m "$mod" '.size == $s and .modified == $m' <<< "$prev")
+  if [ "$same" = true ]; then sha=$(jq -r '.sha256' <<< "$prev")
+  else log "$name: working out its SHA-256"; sha=$(sha256sum "$iso" | cut -d' ' -f1); fi
+  id="${sha:0:16}"
+  if [ "$same" = true ] && [ "$(jq -r '.status' <<< "$prev")" = imported ] && [ "$(cat "$OUT/$id/.layout" 2>/dev/null)" = "$LAYOUT" ]; then
+    entries+=("$prev"); continue
+  fi
+  # The same content already imported (a renamed or copied ISO) is used as it is.
+  donor=$(jq -c --arg h "$sha" --argjson l "$LAYOUT" 'first(.isos[] | select(.sha256 == $h and .status == "imported" and .layout == $l)) // empty' "$RECORD")
+  DESC="" ERR=""
+  if [ -n "$donor" ] && [ "$(cat "$OUT/$id/.layout" 2>/dev/null)" = "$LAYOUT" ]; then
+    DESC=$(jq -r '.image' <<< "$donor"); log "$name: same content as an imported ISO; using its import"; st=imported
+  else
+    log "$name: importing"
+    if import "$iso" "$id"; then st=imported; log "$name: imported (install image: $DESC)"
+    else st=failed; rc=1; warn "$name: not imported: $ERR; it is tried again at the next check"; fi
+  fi
+  entries+=("$(jq -cn --arg f "$name" --argjson s "$size" --argjson m "$mod" --arg h "$sha" --arg st "$st" --arg id "$id" \
+    --arg img "$DESC" --arg e "$ERR" --arg t "$(date -u +%FT%TZ)" --argjson l "$LAYOUT" \
+    '{file: $f, size: $s, modified: $m, sha256: $h, status: $st, id: $id, image: $img, error: $e, imported: $t, layout: $l}')")
+done
+printf '%s\n' "${entries[@]}" | jq -s '{isos: .}' | write_atomic "$RECORD"
+
+# Imports no current ISO uses (removed or changed ISOs) go.
+keep=$(jq -r '.isos[] | select(.status == "imported") | .id' "$RECORD")
+for d in "$OUT"/*/; do
+  [ -d "$d" ] || continue
+  grep -qxF "$(basename "$d")" <<< "$keep" || { rm -rf "$d"; log "removed the import of an ISO that is no longer in the ISO folder ($(basename "$d"))"; }
+done
+exit "$rc"
