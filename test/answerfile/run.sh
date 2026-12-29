@@ -35,10 +35,76 @@ t=$(stat -c %Y "$w/out/served.xml"); sleep 1
 res=$("$ab" --block-wpbt --first-logon "$cmd" "$in" "$w/out/served.xml")
 [ "$res" = "unchanged wpbt first-logon" ] && [ "$(stat -c %Y "$w/out/served.xml")" = "$t" ] || fail "second run: $res"
 
-# Nothing to do -> 3; a file with two FirstLogonCommands blocks -> 1 and no copy.
+# No FirstLogon commands: the block is added where Windows reads it, creating the oobeSystem
+# Shell-Setup component (and the pass) where missing; the file's own settings are kept.
+shell(){ xmlstarlet sel -T $N -t -v 'count(//u:settings[@pass="oobeSystem"]/u:component[@name="Microsoft-Windows-Shell-Setup"])' "$1"; }
+add_case(){  # add_case NAME: $w/NAME.xml in, checks the served copy
+  local o="$w/out/$1.xml" r; r=$("$ab" --first-logon "$cmd" "$w/$1.xml" "$o") || fail "$1: exit $?"
+  [ "$r" = "changed first-logon" ] || fail "$1: status $r"
+  xmlstarlet val -q -w "$o" || fail "$1: output is not well-formed XML"
+  mapfile -t f < <(fl "$o"); [ "${#f[@]}" = 1 ] && [ "${f[0]}" = "1|$cmd" ] || fail "$1: FirstLogon commands: ${f[*]}"
+  [ "$(shell "$o")" = 1 ] || fail "$1: expected one oobeSystem Shell-Setup component, got $(shell "$o")"
+}
+cat > "$w/tiny.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+    <settings pass="oobeSystem">
+        <component xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+            <OOBE>
+                <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+            </OOBE>
+        </component>
+    </settings>
+    <component xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+        <ConfigureChatAutoInstall>false</ConfigureChatAutoInstall>
+    </component>
+</unattend>
+EOF
+add_case tiny
+[ "$(xmlstarlet sel -T $N -t -v '//u:settings[@pass="oobeSystem"]//u:HideOnlineAccountScreens' "$w/out/tiny.xml")" = true ] || fail "tiny: own OOBE setting lost"
+[ "$(xmlstarlet sel -T $N -t -v 'count(/u:unattend/u:component)' "$w/out/tiny.xml")" = 1 ] || fail "tiny: top-level component changed"
+cat > "$w/noshell.xml" <<'EOF'
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+	<settings pass="oobeSystem">
+		<component name="Microsoft-Windows-International-Core" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+			<UILanguage>en-US</UILanguage>
+		</component>
+	</settings>
+</unattend>
+EOF
+add_case noshell
+xmlstarlet sel -T $N -t -v '//u:component[@name="Microsoft-Windows-Shell-Setup"]/@processorArchitecture' "$w/out/noshell.xml" | grep -qx arm64 || fail "noshell: architecture not taken from the file"
+printf '<unattend xmlns="urn:schemas-microsoft-com:unattend">\n</unattend>\n' > "$w/nooobe.xml"
+add_case nooobe
+
+# A file for several processor architectures (Winhance writes amd64, x86 and arm64): our
+# command goes first in each one's block, and each keeps its own commands after it.
+{ echo '<unattend xmlns="urn:schemas-microsoft-com:unattend">'; echo '	<settings pass="oobeSystem">'
+  for a in amd64 x86 arm64; do cat <<EOF
+		<component name="Microsoft-Windows-Shell-Setup" processorArchitecture="$a" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+			<FirstLogonCommands>
+				<SynchronousCommand wcm:action="add">
+					<Order>1</Order>
+					<CommandLine>cmd.exe /c echo $a</CommandLine>
+				</SynchronousCommand>
+			</FirstLogonCommands>
+		</component>
+EOF
+  done; echo '	</settings>'; echo '</unattend>'; } > "$w/arches.xml"
+r=$("$ab" --first-logon "$cmd" "$w/arches.xml" "$w/out/arches.xml") || fail "arches: exit $?"
+[ "$r" = "changed first-logon" ] || fail "arches: status $r"
+for a in amd64 x86 arm64; do
+  got=$(xmlstarlet sel -T $N -t -m "//u:component[@processorArchitecture='$a']//u:SynchronousCommand" -v 'u:Order' -o '|' -v 'u:CommandLine' -n "$w/out/arches.xml" | paste -sd ';')
+  [ "$got" = "1|$cmd;2|cmd.exe /c echo $a" ] || fail "arches: $a got $got"
+done
+
+# Nothing to do -> 3; no place for the block (empty root) or two FirstLogonCommands blocks for
+# one architecture -> 1 and no copy.
 printf '<unattend/>\n' > "$w/plain.xml"
-rc=0; "$ab" --first-logon "$cmd" "$w/plain.xml" "$w/none.xml" 2>/dev/null || rc=$?
+rc=0; "$ab" "$w/plain.xml" "$w/none.xml" 2>/dev/null || rc=$?
 [ "$rc" = 3 ] && [ ! -e "$w/none.xml" ] || fail "nothing-to-do exit $rc"
+rc=0; "$ab" --first-logon "$cmd" "$w/plain.xml" "$w/none.xml" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] && [ ! -e "$w/none.xml" ] || fail "no-place exit $rc"
 awk '{print} index($0, "<FirstLogonCommands>") {print; print "</FirstLogonCommands>"}' "$in" > "$w/two.xml"
 rc=0; "$ab" --first-logon "$cmd" "$w/two.xml" "$w/two-out.xml" 2>/dev/null || rc=$?
 [ "$rc" = 1 ] && [ ! -e "$w/two-out.xml" ] || fail "layout-error exit $rc"

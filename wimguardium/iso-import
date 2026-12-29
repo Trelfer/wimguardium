@@ -23,6 +23,9 @@
 # layout. A removed ISO takes its import with it; a new or changed one is imported; a failed one
 # is tried again at the next run. Two ISOs with the same content share one import.
 #
+# <out>/stock-answer-files.txt lists the answer files known to be a project's unchanged stock
+# file (Tiny11's), for the stage: see stock_list below.
+#
 # Exit: 0 every ISO is imported; 1 one or more failed (the record and the log say why).
 set -Eeuo pipefail
 
@@ -39,7 +42,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$ISO_DIR" ] && [ -n "$OUT" ] || die "--iso-dir and --out are required"
-for t in 7z wimlib-imagex jq sha256sum od; do command -v "$t" >/dev/null 2>&1 || die "missing dependency: $t"; done
+for t in 7z wimlib-imagex jq sha256sum od curl; do command -v "$t" >/dev/null 2>&1 || die "missing dependency: $t"; done
 LAYOUT=1   # bump when what an import holds changes: every ISO is imported again
 RECORD="$OUT/imports.json"; WORKDIR="$OUT/.work"
 mkdir -p "$OUT"; trap 'rm -rf "$WORKDIR"' EXIT
@@ -123,6 +126,36 @@ for iso in "${isos[@]}"; do
     '{file: $f, size: $s, modified: $m, sha256: $h, status: $st, id: $id, image: $img, error: $e, imported: $t, layout: $l}')")
 done
 printf '%s\n' "${entries[@]}" | jq -s '{isos: .}' | write_atomic "$RECORD"
+
+# Stock answer files: one a project copies unchanged into every ISO it makes, which only answers
+# Windows Setup's own questions. Tiny11's builder copies the autounattend.xml from its repository
+# (its changes are in the image itself), so each version of that file in the repository's history
+# is known by its SHA-256 (CRs and a byte-order mark removed, as a Windows checkout may change
+# them). The list, <out>/stock-answer-files.txt ("SHA-256 project commit"), is kept up to date
+# while an import holds an answer file; if GitHub can't be reached, the last list stays.
+STOCK="$OUT/stock-answer-files.txt"
+stock_list(){
+  local repo=ntdevlabs/tiny11builder api br commits c h new="$WORKDIR/stock" f="$WORKDIR/stock.xml"
+  api="https://api.github.com/repos/$repo"
+  mkdir -p "$WORKDIR"; : > "$new"
+  br=$(curl -fsL --proto =https --max-time 30 "$api" | jq -r '.default_branch // empty') || br=""
+  commits=""; [ -n "$br" ] && { commits=$(curl -fsL --proto =https --max-time 30 "$api/commits?sha=$br&path=autounattend.xml&per_page=100" | jq -r '.[].sha') || commits=""; }
+  [ -n "$commits" ] || { warn "could not read Tiny11's answer-file history from GitHub; using the list from before"; return 0; }
+  for c in $commits; do
+    h=$(awk -v c="$c" '$3 == c {print $1; exit}' "$STOCK" 2>/dev/null) || h=""
+    if [ -z "$h" ] && curl -fsL --proto =https --max-time 30 -o "$f" "https://raw.githubusercontent.com/$repo/$c/autounattend.xml"; then
+      h=$(answer_sha "$f")
+    fi
+    [ -n "$h" ] && echo "$h Tiny11 $c" >> "$new"
+  done
+  [ -s "$new" ] && ! same "$new" "$STOCK" && mv -f "$new" "$STOCK"
+  return 0
+}
+with_answer=0
+for d in $(jq -r '.isos[] | select(.status == "imported") | .id' "$RECORD"); do
+  [ -f "$OUT/$d/autounattend.xml" ] && with_answer=1
+done
+if [ "$with_answer" = 1 ]; then stock_list; else rm -f "$STOCK"; fi
 
 # Imports no current ISO uses (removed or changed ISOs) go.
 keep=$(jq -r '.isos[] | select(.status == "imported") | .id' "$RECORD")

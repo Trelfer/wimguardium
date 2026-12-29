@@ -24,7 +24,7 @@
 #                                      without it (see docs/boot-managers.md)
 #   AUTO_UPDATE_SCHEDULE  ""        -> HHMM: also re-check everything daily at that time
 #   PUID, PGID            99, 100   -> the user and group that own /config
-#   AUTOUNATTEND_URL, WINDOWS_MEDIA, WINDOWS_LANG, PROVISIONING_PACKAGE,
+#   AUTOUNATTEND_URL, PREFER_ISO_ANSWER_FILE, WINDOWS_MEDIA, WINDOWS_LANG, PROVISIONING_PACKAGE,
 #   DRIVER_TOOLS, CONSUMER_APPS, RUNTIMES  -> see the README
 #
 # Volumes: /config (settings, answer file, software, provisioning packages, Windows files,
@@ -176,8 +176,12 @@ build_drivers_once() {
 # wimguardium-software.ps1 and its catalog are served in $OEM$ (-> C:\Windows\Setup\Scripts),
 # your software folder goes to C:\Windows\Setup\Software and your provisioning packages to
 # C:\Windows\Setup\Provisioning; wimguardium-stage adds the script's call to the served answer
-# file's FirstLogon commands. Only with an answer file that has FirstLogon commands.
-stage_on() { grep -lsq '<FirstLogonCommands>' "$AUTOINSTALL_DIR"/* 2>/dev/null; }
+# file's FirstLogon commands, whenever an answer file can be served: yours, or one inside your
+# ISO.
+stage_on() {
+  [ -n "$(find "$AUTOINSTALL_DIR" -maxdepth 1 -type f -iname '*.xml' 2>/dev/null | head -n1)" ] \
+    || [ -n "$(user_isos)" ]
+}
 # serve_folder FOLDER LINK SWITCH -> link FOLDER into the first-logon payload when the stage's
 # command uses SWITCH (it has something to do); remove the link otherwise.
 serve_folder() {

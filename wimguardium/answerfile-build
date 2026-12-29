@@ -12,8 +12,10 @@
 #                     answer file that installs through pe.cmd; otherwise a warning.
 #   --first-logon CMD Insert CMD (plain text; escaped here) as the first FirstLogon command
 #                     (Order 1; the file's own commands move down by one), so it runs before
-#                     the file's own first-logon steps (enrollment, restart). Applied only
-#                     when the file has FirstLogon commands.
+#                     the file's own first-logon steps (enrollment, restart); in a file for
+#                     several processor architectures, into each one's block. A file without
+#                     FirstLogon commands gets the block, in its oobeSystem Shell-Setup
+#                     component (created, with its pass, where missing); nothing else changes.
 #
 # Exit status and output:
 #   0  OUT holds the served copy. stdout: "changed" or "unchanged" (OUT rewritten only on a
@@ -48,10 +50,11 @@ PE_REBOOT='echo:wpeutil.exe reboot'        # the pe.cmd line the WPBT lines go b
 WPBT_PRINT='cmd.exe /c &gt;&gt;X:\pe.cmd (echo:call :print ^"Blocking software installs pushed by the firmware^")'
 WPBT_REG='cmd.exe /c &gt;&gt;X:\pe.cmd (echo:reg.exe LOAD HKLM\mount W:\Windows\System32\config\SYSTEM&amp;echo:reg.exe ADD ^"HKLM\mount\ControlSet001\Control\Session Manager^" /v DisableWpbtExecution /t REG_DWORD /d 1 /f&amp;echo:reg.exe UNLOAD HKLM\mount)'
 
-flc=0 wp=0 drv="" applied=""
-if [ -n "$cmd" ] && grep -qF '<FirstLogonCommands>' "$f"; then
+flc=0 wp=0 drv="" applied="" addblk=0
+if [ -n "$cmd" ]; then
   flc=1
   drv="<CommandLine>$(printf '%s' "$cmd" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')</CommandLine>"   # XML text
+  grep -qE '<FirstLogonCommands[ >]' "$f" || addblk=1
 fi
 if [ "$wpbt" = 1 ]; then
   if grep -qF "$PE_REBOOT" "$f"; then wp=1
@@ -61,7 +64,29 @@ fi
 
 mkdir -p "$(dirname "$out")" || exit 1
 tmp="$out.tmp"; stats=$(mktemp) || exit 1
-trap 'rm -f "$stats" "$tmp"' EXIT
+src="$f"
+trap 'rm -f "$stats" "$tmp" "$out.blk"' EXIT
+# No FirstLogon commands: add an empty block, where Windows reads it (the oobeSystem pass,
+# Shell-Setup component), creating the component or the pass if the file has none. The main
+# pass below then fills it. (wcm is declared on the block itself: its commands use wcm:action.)
+if [ "$addblk" = 1 ]; then
+  ARCH=$(grep -oE 'processorArchitecture="[a-z0-9]+"' "$f" | head -n1 | cut -d'"' -f2)
+  ARCH="${ARCH:-amd64}" awk '
+    BEGIN { arch = ENVIRON["ARCH"]; wcm = "xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\""
+            comp = "<component name=\"Microsoft-Windows-Shell-Setup\" processorArchitecture=\"" arch "\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">" }
+    function ind(s) { match(s, /^[ \t]*/); return substr(s, 1, RLENGTH) }
+    function blk(i) { print i "<FirstLogonCommands " wcm ">"; print i "</FirstLogonCommands>"; done++ }
+    !done && /<settings pass="oobeSystem">/ { inoobe = 1 }
+    !done && inoobe && /<component[ >]/ && /name="Microsoft-Windows-Shell-Setup"/ { inshell = 1 }
+    !done && inshell && /<\/component>/ { i = ind($0); blk(i "\t"); inshell = 0 }
+    !done && inoobe && /<\/settings>/ { i = ind($0); print i "\t" comp; blk(i "\t\t"); print i "\t</component>"; inoobe = 0 }
+    !done && /<\/unattend>/ { i = ind($0); print i "\t<settings pass=\"oobeSystem\">"; print i "\t\t" comp; blk(i "\t\t\t"); print i "\t\t</component>"; print i "\t</settings>" }
+    { print }
+    END { printf "%d\n", done > "/dev/stderr" }' "$f" > "$out.blk" 2> "$stats" || { warn "could not edit $(basename "$f"); serving it unchanged"; exit 1; }
+  read -r added < "$stats" 2>/dev/null
+  [ "${added:-0}" = 1 ] || { warn "$(basename "$f") has an unexpected layout (no place for FirstLogon commands); serving it unchanged"; exit 1; }
+  src="$out.blk"
+fi
 # One pass: in the windowsPE pass, insert
 # the WPBT commands before the one that writes pe.cmd's reboot line and renumber the
 # commands after them; inside <FirstLogonCommands>, shift every <Order> down by one and
@@ -90,24 +115,32 @@ WP="$wp" MARK="$PE_REBOOT" WP1="$WPBT_PRINT" WP2="$WPBT_REG" awk '
           for (j = 1; j <= nb; j++) print (shift ? set_order(b[j], order_of(b[j]) ? order_of(b[j]) + shift : 0) : b[j])
         }
         next }
+  # Where each block is: an oobeSystem Shell-Setup component, one per processor architecture
+  # (a file for several architectures has a block for each; Windows reads its own).
+  flc && /<settings pass="oobeSystem">/ { inoobe = 1 }
+  flc && inoobe && /<\/settings>/ { inoobe = 0 }
+  flc && inoobe && /<component[ >]/ && /name="Microsoft-Windows-Shell-Setup"/ {
+    arch = match($0, /processorArchitecture="[^"]*"/) ? substr($0, RSTART + 23, RLENGTH - 24) : "?" }
+  flc && /<\/component>/ { arch = "" }
   flc && /<\/FirstLogonCommands>/ { inblk = 0 }
   flc && inblk && match($0, /<Order>[0-9]+<\/Order>/) {
     num = substr($0, RSTART + 7, RLENGTH - 15) + 1
     $0 = substr($0, 1, RSTART - 1) "<Order>" num "</Order>" substr($0, RSTART + RLENGTH)
   }
   { print }
-  flc && /<FirstLogonCommands>/ {
+  flc && /<FirstLogonCommands[ >]/ {
     fc++; inblk = 1
+    if (arch == "" || seen[arch]++) odd++
     match($0, /^[ \t]*/); ind = substr($0, 1, RLENGTH)
     print ind "\t<SynchronousCommand wcm:action=\"add\">"
     print ind "\t\t<Order>1</Order>"
     print ind "\t\t" drv
     print ind "\t</SynchronousCommand>"
   }
-  END { printf "%d %d\n", fc, wc > "/dev/stderr" }' "$f" > "$tmp" 2> "$stats" || { warn "could not edit $(basename "$f"); serving it unchanged"; exit 1; }
-read -r fc wc < "$stats" 2>/dev/null
-if { [ "$flc" = 1 ] && [ "${fc:-0}" != 1 ]; } || { [ "$wp" = 1 ] && [ "${wc:-0}" != 1 ]; }; then
-  warn "$(basename "$f") has an unexpected layout (FirstLogonCommands blocks: ${fc:-?}, pe.cmd reboot commands: ${wc:-?}); serving it unchanged"
+  END { printf "%d %d %d\n", fc, wc, odd > "/dev/stderr" }' "$src" > "$tmp" 2> "$stats" || { warn "could not edit $(basename "$f"); serving it unchanged"; exit 1; }
+read -r fc wc odd < "$stats" 2>/dev/null
+if { [ "$flc" = 1 ] && { [ "${fc:-0}" -lt 1 ] || [ "${odd:-1}" != 0 ]; }; } || { [ "$wp" = 1 ] && [ "${wc:-0}" != 1 ]; }; then
+  warn "$(basename "$f") has an unexpected layout (FirstLogonCommands blocks: ${fc:-?}, outside an oobeSystem Shell-Setup component or two for one architecture: ${odd:-?}; pe.cmd reboot commands: ${wc:-?}); serving it unchanged"
   exit 1
 fi
 [ "$wp" = 1 ] && applied+=" wpbt"

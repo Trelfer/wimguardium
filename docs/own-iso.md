@@ -18,6 +18,18 @@ The ISO folder is an import source. At start and at each update check, before an
 - **The folder stays in step.** A new or changed ISO is imported. A removed ISO's import is deleted. An ISO that failed to import (unreadable, not 64-bit UEFI media, not enough free space) is tried again at the next check, and until then the container keeps serving what it served before.
 - **Disk space.** An import takes about the ISO's size, a little more when its image was repacked, since LZX is less compact than LZMS. The install share links to it rather than holding a second copy.
 
+## The ISO's own answer file
+
+A modified Windows ISO can carry an `autounattend.xml` of its own (Microsoft's ISOs have none). Which answer file a device gets:
+
+- **A project's stock answer file is recognised.** [Tiny11](https://github.com/ntdevlabs/tiny11builder)'s builder copies the `autounattend.xml` from its repository unchanged into every ISO it makes. That file only answers Windows Setup's own questions (skip the product key, hide the online-account screens, install image 1 compressed); Tiny11's changes are in the image itself. The container compares the ISO's file with every version of that file in Tiny11's repository, by SHA-256, and when they match and you have an answer file, **yours is used**. Tiny11's image keeps all its changes. The list of versions is refreshed at each update check while an ISO carries an answer file; if GitHub can't be reached, the last list is used.
+- **Any other answer file inside the ISO** (a modified Tiny11 file, AtlasOS and the like) is how its project installs it, so by default (`PREFER_ISO_ANSWER_FILE=true`) the ISO's file is used and yours is not. Set `PREFER_ISO_ANSWER_FILE=false` to use yours. Either way, the ISO's `$OEM$` files go with its own answer file only.
+- **No answer file of yours:** the ISO's own file is used.
+
+Whichever file is served gets the first-logon software stage added to it as its first first-logon command, so drivers, runtimes and your software install on every build. The log names the file used, for example `answer file: yours, autounattend.xml; the one inside tiny11.iso is Tiny11's stock file`.
+
+Tested in a VM with Secure Boot on: a Tiny11 ISO made with Tiny11's builder installed with Tiny11's own answer file, and with a Schneegans answer file, which ran unattended on Tiny11's image. The first-logon software stage ran on both.
+
 ## Example: OSDCloud
 
 [OSDCloud](https://www.osdcloud.com) (David Segura / Recast Software) builds a WinPE that downloads Windows from Microsoft and deploys it with the OEM's driver pack, Autopilot settings and more. You don't need it to use WIMguardium, but if you deploy with OSDCloud, WIMguardium can network-boot it with Secure Boot on:

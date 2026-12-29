@@ -52,6 +52,7 @@ ENV SERVER_IP="" \
     PUID=99 \
     PGID=100 \
     AUTOUNATTEND_URL="" \
+    PREFER_ISO_ANSWER_FILE=true \
     WINDOWS_MEDIA=consumer \
     WINDOWS_LANG=en-us \
     PROVISIONING_PACKAGE=false \

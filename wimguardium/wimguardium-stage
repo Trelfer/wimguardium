@@ -45,7 +45,7 @@ FALLBACK_DIR="$CONFIG/boot-fallback"         # devices given the fallback boot m
 SMB_PASS_FILE="$CONFIG/.smb-password"
 BOOTMGR_GUID='{9dea862c-5cdd-4e70-acc1-f32b344d4795}'
 TFTP_WINDOW=16      # blocks per acknowledgement when the boot manager loads WinPE (RFC 7440)
-BASE_LAYOUT=2       # what extract_base keeps; a new value re-reads the media once
+BASE_LAYOUT=3       # what extract_base keeps; a new value re-reads the media once
 
 LOG_TAG=wimguardium-stage
 for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
@@ -182,6 +182,12 @@ extract_base(){
     log "$src_label has no install image: serving its $kind WinPE, which runs its own deployment"
     log "  for it, the answer file, the first-logon software stage, the enrollment package and the firmware-installer block don't apply"
   fi
+  # A modified Windows ISO (Tiny11, AtlasOS, ...) can carry an answer file and Setup files of
+  # its own; Microsoft's media has neither. They're kept to be served as the ISO's own.
+  if [ -n "$iso" ] && [ ! -f "$new/own-pe" ]; then
+    media_get "$new/own-setup" autounattend.xml 'sources/$oem$'
+    [ -f "$new/own-setup/autounattend.xml" ] && log "$src_label carries its own answer file$([ -d "$new/own-setup/sources/\$oem\$" ] && echo " and Setup files (\$OEM\$)")"
+  fi
   echo "$src_stamp" > "$new/.src-stamp"
   rm -rf "$BASE"; mv "$new" "$BASE"
   rm -rf "$SHARE/sources.old"; [ -d "$SHARE/sources" ] && mv "$SHARE/sources" "$SHARE/sources.old"
@@ -260,6 +266,24 @@ else
   [ ${#xmls[@]} -eq 1 ] && answer="${xmls[0]}"
   [ ${#xmls[@]} -gt 1 ] && log "several answer files and none named autounattend.xml; serving Windows Setup without one"
 fi
+# A modified Windows ISO's own answer file (Tiny11, AtlasOS, ...) is how its project installs
+# it, so it's used over yours unless PREFER_ISO_ANSWER_FILE=false (and when you have none).
+# A project's unchanged stock file (iso-import's list, by SHA-256: Tiny11's, whose changes are
+# in the image) only answers Setup's own questions, so yours is used over it.
+iso_answer=""
+if [ -z "$own_pe" ] && [ -f "$BASE/own-setup/autounattend.xml" ]; then
+  stock=""; [ -n "$answer" ] && [ -f "$ISO_IMAGES/stock-answer-files.txt" ] \
+    && stock=$(awk -v h="$(answer_sha "$BASE/own-setup/autounattend.xml")" '$1 == h {print $2; exit}' "$ISO_IMAGES/stock-answer-files.txt")
+  if [ -n "$stock" ]; then
+    log "answer file: yours, $(basename "$answer"); the one inside $src_label is $stock's stock file, which only answers Windows Setup's questions ($stock's changes are in the image)"
+  elif [ -z "$answer" ] || setting_bool PREFER_ISO_ANSWER_FILE true; then
+    iso_answer="$BASE/own-setup/autounattend.xml"
+    log "answer file: the one inside $src_label$([ -n "$answer" ] && echo "; yours ($(basename "$answer")) is not used (set PREFER_ISO_ANSWER_FILE=false to use yours)")"
+    answer="$iso_answer"
+  else
+    log "answer file: yours, $(basename "$answer"), over the one inside $src_label (PREFER_ISO_ANSWER_FILE=false)"
+  fi
+fi
 served="$WORK/autounattend.xml"
 if [ -n "$own_pe" ]; then
   rm -f "$served"; runner=own   # its own deployment: no Windows Setup, no answer file
@@ -305,8 +329,34 @@ oem_src=()
 [ -d "$STAGE_SRC/\$OEM\$" ] && oem_src+=("$STAGE_SRC/\$OEM\$/")
 [ -d "$CUSTOM/\$OEM\$" ] && oem_src+=("$CUSTOM/\$OEM\$/")
 [ -n "$own_pe" ] && oem_src=()
-if [ ${#oem_src[@]} -gt 0 ]; then
-  mkdir -p "$SHARE/\$OEM\$"; rsync -a --copy-dirlinks --delete "${oem_src[@]}" "$SHARE/\$OEM\$/"
+# With the ISO's own answer file, the ISO's own Setup files ($OEM$) go in too, on top: where
+# both have the same file, the ISO's is kept.
+iso_oem=""; [ -n "$iso_answer" ] && [ -d "$BASE/own-setup/sources/\$oem\$" ] && iso_oem="$BASE/own-setup/sources/\$oem\$/"
+if [ ${#oem_src[@]} -gt 0 ] || [ -n "$iso_oem" ]; then
+  mkdir -p "$SHARE/\$OEM\$"
+  if [ ${#oem_src[@]} -gt 0 ]; then rsync -a --copy-dirlinks --delete "${oem_src[@]}" "$SHARE/\$OEM\$/"
+  else find "$SHARE/\$OEM\$" -mindepth 1 -delete; fi
+  if [ -n "$iso_oem" ]; then
+    # Read from the ISO in lower case, so each folder is matched to an existing one whatever
+    # its case (Windows doesn't tell Setup from setup).
+    both=""
+    while IFS= read -r f; do
+      dest="$SHARE/\$OEM\$"
+      IFS=/ read -ra parts <<< "${f#./}"
+      for p in "${parts[@]}"; do
+        m=$(find "$dest" -mindepth 1 -maxdepth 1 -iname "$p" -print -quit 2>/dev/null)
+        dest="${m:-$dest/$p}"
+      done
+      [ -e "$dest" ] && both+=" ${f#./}"
+      mkdir -p "$(dirname "$dest")" && cp -f "$iso_oem/$f" "$dest"
+    done < <(cd "$iso_oem" && find . -type f)
+    [ -n "$both" ] && warn "$src_label's \$OEM\$ replaces WIMguardium's copy of:$both"
+  fi
+  # Windows Setup reads $OEM$ only next to itself, in WinPE's 512 MB working space (start.cmd
+  # copies it there); answer files that install through pe.cmd copy it from the share.
+  oem_mb=$(du -sm "$SHARE/\$OEM\$" | cut -f1)
+  [ "$runner" != pe ] && [ "$oem_mb" -gt 400 ] \
+    && warn "\$OEM\$ is $oem_mb MB: Windows Setup copies it into WinPE's 512 MB working space, which it may not fit; keep large installers out of it"
 else rm -rf "$SHARE/\$OEM\$"; fi
 if [ -z "$own_pe" ] && [ -d "$CUSTOM/\$WinPEPackage\$" ]; then mkdir -p "$SHARE/\$WinPEPackage\$"; rsync -a --delete "$CUSTOM/\$WinPEPackage\$/" "$SHARE/\$WinPEPackage\$/"
 else rm -rf "$SHARE/\$WinPEPackage\$"; fi
@@ -364,6 +414,16 @@ else
   echo 'goto :eof'
   echo ':mapped'
   echo 'echo *** Install share connected as Z: ***'
+  # Windows Setup copies $OEM$ (the first-logon stage, your custom files) into Windows only from
+  # next to itself.
+  if [ "$runner" = setup ] || [ "$runner" = none ]; then
+    echo 'if not exist Z:\$OEM$ goto setup'
+    echo 'xcopy Z:\$OEM$ X:\sources\$OEM$ /e /i /h /q /y >nul && goto setup'
+    echo 'echo.'
+    echo 'echo Could not copy the Setup files ($OEM$) into WinPE: they are larger than its working space.'
+    echo 'goto :eof'
+    echo ':setup'
+  fi
   case "$runner" in
     pe)
       echo 'wpeinit -unattend:X:\pxe\unattend.xml'

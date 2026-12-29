@@ -15,6 +15,10 @@ A containerized approach to deploying Windows 11 over the network that prioritiz
 
 This is the network boot Microsoft documents in [Configure a PXE server to load Windows PE](https://learn.microsoft.com/en-us/windows/deployment/configure-a-pxe-server-to-load-windows-pe): WIMguardium is the PXE responder, TFTP server and file share from that page, set up and kept current for you. All of it comes from stock Windows 11 files that the container downloads from Microsoft, or from an ISO you supply. Microsoft's files are never changed.
 
+**Devices: 64-bit PCs (x64) that boot in UEFI mode.** That covers Intel and AMD PCs. ARM64 PCs (such as Snapdragon laptops) and legacy BIOS boot aren't supported: the container serves x64 Windows only, and its network boot answers x64 UEFI devices only.
+
+**Stretch goal: ARM64 alongside x64, from the same container.** Microsoft's ARM64 Windows 11 media has the same signed network-boot programs (the 2011- and 2023-signed boot manager and WDS program) as x64. A device reports its architecture when it network-boots, so one container can send each device down its own path: its own boot files, WinPE, install image and first-logon software. No second instance or setting would be needed.
+
 ## Features
 
 - **First-party Secure Boot.** Devices boot only Microsoft-signed files: no shim and no key enrollment. Both the 2023- and the 2011-signed boot managers are served, and a device that refuses one gets the other automatically. See [Boot managers](docs/boot-managers.md).
@@ -70,6 +74,7 @@ Everything is set with environment variables (`-e NAME=value`); there is no web 
 | `WINDOWS_MEDIA` | `consumer` | `consumer` (Home, Pro, Education and variants) or `enterprise` (Enterprise, Pro, Education and variants): which Microsoft media to download | [Windows 11](docs/windows-media.md) |
 | `WINDOWS_LANG` | `en-us` | Media language | [Windows 11](docs/windows-media.md) |
 | `AUTOUNATTEND_URL` | *(empty)* | A Schneegans generator link: the container generates the answer file from it and keeps it current. It holds your local admin password, so mask it | [Answer file](docs/answer-file.md#answer-file-from-a-schneegans-generator-link) |
+| `PREFER_ISO_ANSWER_FILE` | `true` | Only for [your own ISO](docs/own-iso.md) when it carries an answer file of its own. `true`: install with it, as its project intends. `false`: use yours. A project's unchanged stock file that only answers Windows Setup's questions (Tiny11's) is recognised, and yours is used over it either way | [The ISO's own answer file](docs/own-iso.md#the-isos-own-answer-file) |
 | `PROVISIONING_PACKAGE` | `false` | `true`: keep a current bulk-enrollment package (`entra-enrollment.ppkg`) in the provisioning folder that joins each device to Entra ID and Intune. One organization only | [Entra enrollment package](docs/enrollment-package.md) |
 | `DRIVER_TOOLS` | `false` | `true`: install the hardware makers' lightweight, independent driver tools for the hardware found — OEM driver packs, the Dell/HP/Lenovo business update CLIs, a lean board/vendor tool where none applies, and the Intel/NVIDIA/AMD chip tools. `false`: none; drivers come from Windows Update, which always runs | [Software: drivers](docs/software.md#drivers) |
 | `CONSUMER_APPS` | `false` | `true`: also install the PC maker's **companion app** for the brand (Dell SupportAssist, Lenovo Vantage, HP Support Assistant, ASUS Armoury Crate, MSI Center, the NVIDIA App…), for the user to run. Separate from, and composable with, the driver tools; where a companion app covers the same job as a driver tool, the driver tool is skipped in its favour | [Software: drivers](docs/software.md#drivers) |

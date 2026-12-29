@@ -44,6 +44,9 @@ put(){
 write_atomic(){ local t="$1.tmp.$$"; cat > "$t" && mv -f "$t" "$1"; }
 # same SRC DEST -> true when DEST exists with the same content as SRC.
 same(){ cmp -s "$1" "$2" 2>/dev/null; }
+# answer_sha FILE: an answer file's SHA-256 with CRs and a byte-order mark removed (a Windows
+# checkout or editor may change them), to recognise a project's stock answer file.
+answer_sha(){ sed '1s/^\xEF\xBB\xBF//' "$1" | tr -d '\r' | sha256sum | cut -d' ' -f1; }
 # swap_dir NEW DEST -> the directory NEW replaces DEST in one step (the old one is removed).
 swap_dir(){
   rm -rf "$2.old"
