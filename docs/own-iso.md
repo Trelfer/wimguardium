@@ -1,13 +1,41 @@
-# Your own ISO
+# Your ISOs
 
 [← WIMguardium](../README.md)
 
-Put one `.iso` in the `/iso` folder and the container serves it instead of the files it downloads; the Windows download stays idle while it's there. Remove it to go back. Keep only one ISO in the folder. Two kinds work:
+Put any number of `.iso` files in the `/iso` folder. Each one becomes an entry in the device's boot menu, next to the Windows 11 the container downloads (unless `DOWNLOAD_WINDOWS=false`). Remove an ISO and its entry goes. Two kinds work:
 
-- **A Windows install ISO** (with `sources/install.wim`, `.esd` or `.swm`), e.g. one made with your own tools. Everything described here applies to it as to the downloaded files: the answer file, drivers, the enrollment package and the first-logon software stage.
+- **A Windows install ISO** (with `sources/install.wim`, `.esd` or `.swm`): Tiny11, AtlasOS, or one made with your own tools. Everything described here applies to it as to the downloaded files: the answer file, drivers, the enrollment package and the first-logon software stage.
 - **A WinPE with a deployment of its own** (no install image), such as OSDCloud. The container serves its WinPE over the network and lets it run its own startup. It loads your [WinPE drivers](drivers.md) and the Intel storage drivers first, then runs the image's `startnet.cmd` as WinPE would. The image's own tool then decides what happens, so WIMguardium's answer file, first-logon software stage, enrollment package and firmware-installer block don't apply. (A WinPE with its own `winpeshl.ini` is served unchanged, without the extra drivers.)
 
-Network boot itself is the same for both: proxy DHCP, Microsoft's signed boot managers with the [Secure Boot fallback](boot-managers.md), and the [menu or zero-touch](../README.md#environment-variables) start.
+Only Windows media can be an entry. Network boot runs on Microsoft's own signed boot manager, which starts Windows boot images and nothing else, so Linux or other tools ISOs can't be served. That is what keeps Secure Boot on without a shim or key enrollment.
+
+## The boot menu
+
+A device that network-boots shows Windows Boot Manager's menu, one entry per image:
+
+```
+Install Windows 11 26H2 (erases the disk)
+Install tiny11 (erases the disk)
+Start OSDCloud (its own deployment)
+```
+
+The downloaded Windows comes first, then your ISOs by file name. Pick one with the arrow keys and press Enter; **Esc** goes back to the firmware's boot menu. With a single image, the menu shows *Install Windows (erases this computer's disk)* as before.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DOWNLOAD_WINDOWS` | `true` | `true`: the container downloads the current Windows 11 and offers it in the menu. `false`: only your ISOs (the downloaded files are removed) |
+| `PREFERRED_ISO` | `default` | The highlighted entry, and the one `AUTO_INSTALL=true` installs. `default`: the downloaded Windows. Otherwise an ISO's file name without `.iso`, in any case, e.g. `tiny11`. If it names no ISO in the menu, the first entry is used and the log says so |
+
+Every entry starts from the same boot manager (`BOOT_MANAGER`), and each boots its own media's WinPE, so each image installs with the Windows Setup it was made with. A device downloads only the WinPE of the entry it picks. Each image has its own folder on the install share; the first-logon stage and your custom files are stored once and linked into each.
+
+## Images with 2011 boot files
+
+Microsoft is retiring the Secure Boot certificates from 2011 ([KB5025885](https://support.microsoft.com/topic/kb5025885-how-to-manage-the-windows-boot-manager-revocations-for-secure-boot-changes-associated-with-cve-2023-24932-41a975df-beb2-40c1-99a3-b3ff139f832d)). Current Windows 11 media carries boot files signed for both the 2011 and the 2023 certificates; older media (Windows 10, early Windows 11 releases, a WinPE made with an older ADK) carries only the 2011 ones. The container reads the signatures of each image's boot files. An image with only 2011 boot files:
+
+- **is served,** marked *2011 boot files* in the menu and in the log, which recommends rebuilding it from current Windows 11 media (for a WinPE such as OSDCloud's, with a current ADK);
+- **boots under either boot manager.** The device's Secure Boot checks only the boot manager; the boot manager then checks WinPE's loader, and it accepts the 2011-signed one. Tested in a VM with Secure Boot on: a Windows 10 22H2 WinPE started under the 2023 boot manager on firmware trusting only the 2023 certificates, and on firmware with the 2011 certificate revoked, and picked from the menu next to Windows 11, it installed from its own share.
+
+Network boot itself is the same for every entry: proxy DHCP, Microsoft's signed boot managers with the [Secure Boot fallback](boot-managers.md), and the [menu or unattended](../README.md#environment-variables) start.
 
 ## How an ISO is imported
 
@@ -15,7 +43,7 @@ The ISO folder is an import source. At start and at each update check, before an
 
 - **The fastest install image.** The image's format is read from its header inside the ISO before anything is copied. An image in Windows' high-ratio LZMS format (an `install.esd`, or one exported with DISM's `/Compress:recovery`, as Tiny11 does) is repacked to LZX, the format of Microsoft's own `install.wim`. It holds the same Windows images, and every device unpacks it much faster over the network. A split image (`install.swm`, `install2.swm`, …) is joined into one `install.wim` the same way. Any other image is copied as it is. Repacking takes a few minutes of the server's CPU, once per ISO, and about twice the image's size in free space while it runs.
 - **A record of every ISO.** `/config/iso-images/imports.json` lists each ISO with its SHA-256, whether it was imported or failed (and why), and what was done to its install image. An ISO is checked again only when its name, size or time changes. A renamed or copied ISO with the same content uses the existing import.
-- **The folder stays in step.** A new or changed ISO is imported. A removed ISO's import is deleted. An ISO that failed to import (unreadable, not 64-bit UEFI media, not enough free space) is tried again at the next check, and until then the container keeps serving what it served before.
+- **The folder stays in step.** A new or changed ISO is imported. A removed ISO's import is deleted. An ISO that failed to import (unreadable, not 64-bit UEFI media, not enough free space) is left out of the menu and tried again at the next check.
 - **Disk space.** An import takes about the ISO's size, a little more when its image was repacked, since LZX is less compact than LZMS. The install share links to it rather than holding a second copy.
 
 ## The ISO's own answer file
@@ -35,8 +63,8 @@ Tested in a VM with Secure Boot on: a Tiny11 ISO made with Tiny11's builder inst
 [OSDCloud](https://www.osdcloud.com) (David Segura / Recast Software) builds a WinPE that downloads Windows from Microsoft and deploys it with the OEM's driver pack, Autopilot settings and more. You don't need it to use WIMguardium, but if you deploy with OSDCloud, WIMguardium can network-boot it with Secure Boot on:
 
 1. Build an OSDCloud ISO as [OSDCloud's setup guide](https://www.osdcloud.com/osdcloud-v1/osdcloud/setup) describes.
-2. Put `OSDCloud.iso` (from the workspace folder) in `/iso`. The log shows `serving OSDCloud.iso (its own OSDCloud deployment)`.
-3. Network-boot a device: OSDCloud starts as it does from a USB stick.
+2. Put `OSDCloud.iso` (from the workspace folder) in `/iso`. The menu gets *Start OSDCloud (its own deployment)*, and the log shows `OSDCloud.iso (its own OSDCloud deployment)`.
+3. Network-boot a device and pick that entry (or set `PREFERRED_ISO=OSDCloud`): OSDCloud starts as it does from a USB stick.
 
 Tested in a VM with Secure Boot on (2011 and 2023 certificates): an OSDCloud 26.12.14.1 zero-touch ISO network-booted, downloaded Windows 11 26H2 Pro from Microsoft, applied it, and the device started Windows setup (OOBE) from its own disk.
 

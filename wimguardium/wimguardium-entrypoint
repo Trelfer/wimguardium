@@ -26,11 +26,11 @@
 #                                      (see the update handler below)
 #   AUTO_UPDATE_SCHEDULE  ""        -> HHMM: also re-check everything daily at that time
 #   PUID, PGID            99, 100   -> the user and group that own /config
-#   PREFER_ISO_ANSWER_FILE, WINDOWS_MEDIA, WINDOWS_LANG, PROVISIONING_PACKAGE,
+#   DOWNLOAD_WINDOWS, PREFERRED_ISO, PREFER_ISO_ANSWER_FILE, WINDOWS_MEDIA, WINDOWS_LANG, PROVISIONING_PACKAGE,
 #   DRIVER_TOOLS, CONSUMER_APPS, RUNTIMES  -> see the README
 #
 # Volumes: /config (settings, answer file, software, provisioning packages, Windows files,
-# served files), /iso (optional: your own ISO, served instead of the built Windows files).
+# served files), /iso (optional: your ISOs, each a menu entry next to the downloaded Windows).
 
 LOG_TAG=wimguardium
 for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
@@ -131,11 +131,15 @@ run_step() {
     "$@" ) 200>"$lock"
 }
 
-# Your own ISO: any in the ISO folder, served instead of the built Windows files.
+# Your ISOs: each one in the ISO folder is a menu entry, next to the downloaded Windows.
 user_isos() { local f; for f in "$ISO_DIR"/*.[iI][sS][oO]; do [ -f "$f" ] && basename "$f"; done; true; }
+download_on() { setting_bool DOWNLOAD_WINDOWS true; }
 build_media_once() {
-  local mine media args; mine=$(user_isos | paste -sd " ")
-  if [ -n "$mine" ]; then log "serving your ISO ($mine); the Windows builder is idle"; return 0; fi
+  local media args
+  if ! download_on; then
+    [ -d "$MEDIA_DIR" ] && { rm -rf "$MEDIA_DIR" "$CONFIG/winmedia-work"; log "DOWNLOAD_WINDOWS=false: the downloaded Windows files removed"; }
+    return 0
+  fi
   media=$(setting_choice WINDOWS_MEDIA consumer consumer enterprise)
   [ "$media" = enterprise ] && media=business
   args=( --out "$MEDIA_DIR" --work "$CONFIG/winmedia-work" --media "$media" "${UPDATE_KEEP[@]}" )
@@ -291,7 +295,7 @@ media_stamp() { cat "$MEDIA_DIR/.built" 2>/dev/null; find "$ISO_DIR" -maxdepth 1
 #   Schneegans answer file a Schneegans answer file there       the Schneegans generator
 #   Intel drivers          always                               Intel's downloads
 #   ISO imports            ISOs in /iso                         (your ISOs) Tiny11's stock answer files
-#   Windows                no ISO of yours in /iso              Microsoft's Windows Update catalog
+#   Windows                DOWNLOAD_WINDOWS=true (the default)  Microsoft's Windows Update catalog
 #
 # (The enrollment package's renewal is not an update: see build_ppkg_once.)
 updates_on() { setting_bool AUTO_UPDATE true; }
@@ -303,7 +307,7 @@ feature_in_use() {
     schneegans) a=$(answer_pick "$AUTOINSTALL_DIR") && schneegans_link "$a" >/dev/null ;;
     drivers)    true ;;
     isos)       [ -n "$(user_isos)" ] ;;
-    windows)    [ -z "$(user_isos)" ] ;;
+    windows)    download_on ;;
   esac
 }
 # feature_state FEATURE -> a fingerprint of what the feature holds (empty: nothing yet).

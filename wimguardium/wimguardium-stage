@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# wimguardium-stage -- build what the PXE services serve, from the stock Windows files (the
-# built /config/windows, or your ISO), your answer file, drivers and custom files. Safe to
-# re-run: only what changed is rebuilt, and every file is swapped in whole, so a device
-# that is booting never sees a half-written one.
+# wimguardium-stage -- build what the PXE services serve: one boot menu entry per image (the
+# Windows the container downloads, and each of your ISOs), from the stock Windows files, your
+# answer file, drivers and custom files. Safe to re-run: only what changed is rebuilt, and every
+# file is swapped in whole, so a device that is booting never sees a half-written one.
 #
 #   /config/serve/tftp/    (TFTP, read by the device's firmware and the Windows boot manager)
 #     bootmgfw.efi           the default boot manager (BOOT_MANAGER era)
@@ -10,21 +10,25 @@
 #     wdsmgfw.efi, wdsmgfw-fallback.efi  WDS's network boot program for each, offered first:
 #                            started by it, the boot manager loads WinPE with a TFTP window
 #     en-us/... .mui         their text resources (every language in the media)
-#     boot/bcd               the media's boot configuration: menu or auto, no Tools entries,
-#                            the TFTP window for WinPE
+#     boot/bcd               the boot configuration: an entry per image, the preferred one the
+#                            default, menu or not (AUTO_INSTALL), no Tools entries, the TFTP window
 #     boot/boot.sdi, efi/microsoft/boot/fonts/
-#     sources/boot.wim       the media's Windows Setup PE, plus \pxe\start.cmd, winpeshl.ini,
+#     sources/boot.wim       the downloaded Windows' Setup PE, plus \pxe\start.cmd, winpeshl.ini,
 #                            the served answer file and the WinPE drivers
-#   /config/serve/share/   (SMB share "install", mapped as Z: in WinPE)
-#     sources/install.*      the media's install image (a link to the built one)
+#     sources/<pe>.wim       the same for each ISO (<pe>: 4 hex digits of its import, exactly the
+#                            length of "boot": the entry's device data holds the path's length)
+#   /config/serve/share/<image>/   (SMB share "install" or "install-<id>", Z: in that WinPE)
+#     sources/install.*      the image's install image (a link to the built one or its import)
 #     autounattend.xml       the served answer file
 #     $OEM$\, $WinPEPackage$\  the first-logon stage, your software and provisioning packages, ...
-#   /config/serve/dnsmasq.conf, smb.conf
+#   /config/serve/images/<image>/  what is read from each media once (WinPE, boot files)
+#   /config/serve/dnsmasq.conf, smb.conf, images.list (WinPE file -> menu name, for the log)
 #
 # Nothing in the media is changed: files are copied (or linked) out of it, and WinPE is a copy.
 #
-# Environment: SERVER_IP (else the container's address), AUTO_INSTALL (true|false),
-# BOOT_MANAGER (2023|2011), FALLBACK_BOOT_MACS and the software stage settings (read through wimguardium-software-args).
+# Environment: SERVER_IP (else the container's address), DOWNLOAD_WINDOWS, PREFERRED_ISO,
+# AUTO_INSTALL (true|false), BOOT_MANAGER (2023|2011), FALLBACK_BOOT_MACS,
+# PREFER_ISO_ANSWER_FILE and the software stage settings (read through wimguardium-software-args).
 #
 # Exit: 0 served content is current; 3 nothing to serve yet (no Windows files); 1 error (the
 # previous content stays in place).
@@ -36,7 +40,8 @@ ISO_DIR=/iso
 MEDIA_DIR="$CONFIG/windows"                # the built Windows files (winmedia-build)
 ISO_IMAGES="$CONFIG/iso-images"            # your ISOs, imported: what is served from each (iso-import)
 SERVE="$CONFIG/serve"
-TFTP="$SERVE/tftp"; SHARE="$SERVE/share"; BASE="$SERVE/base"; WORK="$SERVE/work"
+TFTP="$SERVE/tftp"; SHARE="$SERVE/share"; IMAGES="$SERVE/images"; WORK="$SERVE/work"
+OEM_MASTER="$SERVE/oem"                      # $OEM$ as served, hard-linked into each image's folder
 INTEL_DRIVERS="$CONFIG/injection/intel"       # the Intel RST/VMD drivers (winject-build)
 CUSTOM="$CONFIG/injection/custom"            # your WinPE drivers ($WinPEDriver$) and custom files
 ANSWER_DIR="$CONFIG/autoinstall"
@@ -52,7 +57,7 @@ LOG_TAG=wimguardium-stage
 for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
   [ -f "$WG_LIB" ] && break; done; . "$WG_LIB"
 fp(){ sha256sum | cut -c1-32; }
-mkdir -p "$TFTP" "$SHARE" "$WORK" "$FALLBACK_DIR"
+mkdir -p "$TFTP" "$SHARE" "$IMAGES" "$WORK" "$FALLBACK_DIR"
 
 # ---------------------------------------------------------------- server address
 SERVER_IP="${SERVER_IP:-}"
@@ -74,36 +79,45 @@ net_of() {  # net_of IP PREFIX -> network address
 }
 SUBNET="$(net_of "$SERVER_IP" "$PREFIX")/$PREFIX"
 
-# ---------------------------------------------------------------- the Windows files
-# Your ISO (the only .iso in the ISO folder) wins over the built files.
-mapfile -t isos < <(find "$ISO_DIR" -maxdepth 1 -type f -iname '*.iso' 2>/dev/null | sort)
-iso=""
-case ${#isos[@]} in
-  0) [ -f "$MEDIA_DIR/.built" ] || { log "no Windows files yet (the builder is still at work, or put an ISO in the ISO folder); nothing to serve"; exit 3; }
-     read -r m_rel m_bu m_media < "$MEDIA_DIR/.built"
-     src_label="Windows 11 $m_rel (build $m_bu, $m_media media)"
-     src_dir="$MEDIA_DIR"
-     src_stamp="media $(cat "$MEDIA_DIR/.built")" ;;
-  1) # Served from its import (iso-import: its files, in lower case, with a fast install image).
-     iso="${isos[0]}"; src_label=$(basename "$iso")
-     imp=$(jq -r --arg f "$src_label" --argjson s "$(stat -c %s "$iso")" --argjson m "$(stat -c %Y "$iso")" \
-       'first(.isos[] | select(.file == $f and .size == $s and .modified == $m and .status == "imported")) | "\(.id) \(.sha256)"' \
-       "$ISO_IMAGES/imports.json" 2>/dev/null) || imp=""
-     [ -n "$imp" ] || { log "$src_label is not imported yet (see $ISO_IMAGES/imports.json); serving what was served before"; exit 3; }
-     src_dir="$ISO_IMAGES/${imp%% *}"
-     src_stamp="iso ${imp#* }" ;;
-  *) log "several ISOs in the ISO folder; keep only the one to serve"; exit 3 ;;
-esac
-src_stamp="$src_stamp, layout $BASE_LAYOUT"
-# media_get DEST PATH...: copy files (wildcards allowed) out of the media, keeping their paths
-# (all lower case, in the built files and in an import).
-media_get(){
-  local dest="$1" p; shift
-  mkdir -p "$dest"
-  for p in "$@"; do (cd "$src_dir" && cp --parents -r $p "$dest/") 2>/dev/null; done
-  true
-}
+# ---------------------------------------------------------------- the images
+# One per menu entry: the downloaded Windows ("windows", unless DOWNLOAD_WINDOWS=false), then
+# your ISOs by name, each served from its import (iso-import: its files, in lower case, with a
+# fast install image). Each image is known by a key: its folder name everywhere below.
+keys=()
+declare -A label src_dir src_stamp is_iso wim share_name
+# pe_name IMPORT-ID -> the name of its WinPE file: 4 hex digits of the ID not used yet (the BCD
+# entry is the media's own, with only the file name changed, so it must be as long as "boot").
+pe_name(){ local s c u k; for s in 0 4 8 12; do c=${1:$s:4}; u=""; for k in "${keys[@]}"; do [ "${wim[$k]:-}" = "$c" ] && u=1; done; [ -z "$u" ] && { echo "$c"; return; }; done; echo "${1:0:4}"; }
+if setting_bool DOWNLOAD_WINDOWS true; then
+  if [ -f "$MEDIA_DIR/.built" ]; then
+    read -r m_rel m_bu m_media < "$MEDIA_DIR/.built"
+    keys+=(windows); label[windows]="Windows 11 $m_rel"; src_dir[windows]="$MEDIA_DIR"; is_iso[windows]=""
+    src_stamp[windows]="media $(cat "$MEDIA_DIR/.built")"; wim[windows]=boot; share_name[windows]=install
+    long_windows="Windows 11 $m_rel (build $m_bu, $m_media media)"
+  else
+    log "the Windows download isn't ready yet (the builder is still at work); it joins the menu when it is"
+  fi
+fi
+while IFS= read -r iso; do
+  [ -n "$iso" ] || continue
+  f=$(basename "$iso")
+  imp=$(jq -r --arg f "$f" --argjson s "$(stat -c %s "$iso")" --argjson m "$(stat -c %Y "$iso")" \
+    'first(.isos[] | select(.file == $f and .size == $s and .modified == $m and .status == "imported")) | "\(.id) \(.sha256)"' \
+    "$ISO_IMAGES/imports.json" 2>/dev/null) || imp=""
+  [ -n "$imp" ] || { log "$f is not imported yet (see $ISO_IMAGES/imports.json); it joins the menu once it is"; continue; }
+  k=${imp:0:8}
+  if [ -n "${label[$k]:-}" ]; then log "$f has the same content as ${label[$k]}.iso; it is in the menu once"; continue; fi
+  keys+=("$k"); label[$k]="${f%.[iI][sS][oO]}"; src_dir[$k]="$ISO_IMAGES/${imp%% *}"; is_iso[$k]=1
+  src_stamp[$k]="iso ${imp#* }"; wim[$k]=$(pe_name "${imp%% *}"); share_name[$k]="install-$k"
+done < <(find "$ISO_DIR" -maxdepth 1 -type f -iname '*.iso' 2>/dev/null | sort -f)
+if [ ${#keys[@]} -eq 0 ]; then
+  if setting_bool DOWNLOAD_WINDOWS true; then log "nothing to serve yet: no Windows files and no imported ISO"
+  else log "nothing to serve: DOWNLOAD_WINDOWS=false and no imported ISO in the ISO folder"; fi
+  exit 3
+fi
+long(){ [ "$1" = windows ] && echo "$long_windows" || echo "${label[$1]}.iso"; }
 
+# ---------------------------------------------------------------- reading each media
 signer_era(){  # signer_era FILE -> 2011 | 2023 | (nothing: not a Microsoft Windows boot manager)
   # The issuer of the "Microsoft Windows" signing certificate. (osslsigncode writes names as
   # "CN=..., O=..." or "/C=.../CN=..." depending on its version.) The firmware does the
@@ -133,19 +147,28 @@ pick_signed(){  # pick_signed DEST NAME FILE...: each era's first FILE as DEST/<
   done
 }
 
+# extract_base KEY -> what is served from the image's media, read once into $IMAGES/KEY: its
+# boot files, WinPE (only the image the media boots: Windows Setup, all the install needs) and
+# its boot managers, and its install image linked into the image's share folder.
 extract_base(){
-  local new="$SERVE/base.new" bi era f
+  local key="$1" src="${src_dir[$1]}" name; name=$(long "$1")
+  local base="$IMAGES/$key" new="$IMAGES/$key.new" sh="$SHARE/$key" bi era f kind
+  media_get(){  # media_get DEST PATH...: copy files (wildcards allowed) out of the media, keeping their paths
+    local dest="$1" p; shift
+    mkdir -p "$dest"
+    for p in "$@"; do (cd "$src" && cp --parents -r $p "$dest/") 2>/dev/null; done
+    true
+  }
   rm -rf "$new"; mkdir -p "$new"
-  log "reading $src_label"
+  log "reading $name"
   media_get "$new/iso" efi/boot/bootx64.efi efi/microsoft/boot/bcd 'efi/microsoft/boot/fonts/*' boot/boot.sdi sources/boot.wim
   for f in efi/boot/bootx64.efi efi/microsoft/boot/bcd boot/boot.sdi sources/boot.wim; do
-    [ -f "$new/iso/$f" ] || { rm -rf "$new"; die "$src_label has no $f; it is not 64-bit UEFI Windows media"; }
+    [ -f "$new/iso/$f" ] || { rm -rf "$new"; warn "$name has no $f; it is not 64-bit UEFI Windows media, so it is not in the menu"; return 1; }
   done
-  # WinPE: only the image the media boots (Windows Setup), which is all the install needs.
   bi=$(wiminfo "$new/iso/sources/boot.wim" --header 2>/dev/null | awk -F'= ' '/^Boot Index/{print $2+0}')
   [ "${bi:-0}" -gt 0 ] || bi=$(wiminfo "$new/iso/sources/boot.wim" | awk '/^Image Count/{print $3+0}')
   wimexport "$new/iso/sources/boot.wim" "$bi" "$new/winpe.wim" --boot >/dev/null \
-    || { rm -rf "$new"; die "could not copy WinPE out of boot.wim"; }
+    || { rm -rf "$new"; warn "could not copy WinPE out of $name's boot.wim; it is not in the menu"; return 1; }
   rm -f "$new/iso/sources/boot.wim"
   # Boot managers: the media's bootx64.efi, and the copy Windows keeps in WinPE for the 2023
   # certificates (EFI_EX). WDS's network boot program likewise (PXE, PXE_EX). Each is named
@@ -158,20 +181,20 @@ extract_base(){
   pick_signed "$new/wds" wdsmgfw.efi "$new/ex/PXE/wdsmgfw.efi" "$new/ex/PXE_EX/wdsmgfw_EX.efi"
   rm -rf "$new/ex"
   [ -f "$new/bm/2011/bootmgfw.efi" ] || [ -f "$new/bm/2023/bootmgfw.efi" ] \
-    || { rm -rf "$new"; die "no Microsoft-signed boot manager found in $src_label"; }
+    || { rm -rf "$new"; warn "no Microsoft-signed boot manager found in $name; it is not in the menu"; return 1; }
   for era in 2011 2023; do
     if [ -f "$new/bm/$era/bootmgfw.efi" ]; then
-      log "boot manager signed for the $era certificates: found$([ -f "$new/wds/$era/wdsmgfw.efi" ] && echo ", with WDS's network boot program")"
-    else log "boot manager signed for the $era certificates: not in this media"; fi
+      log "$name: boot manager signed for the $era certificates: found$([ -f "$new/wds/$era/wdsmgfw.efi" ] && echo ", with WDS's network boot program")"
+    else log "$name: boot manager signed for the $era certificates: not in this media"; fi
   done
   # The install image goes straight into the share, swapped in below: linked to the built
-  # one or your ISO's import (no second copy).
-  rm -rf "$SHARE/sources.new"; mkdir -p "$SHARE/sources.new"
-  for f in "$src_dir"/sources/install.*; do
-    [ -f "$f" ] && { ln "$f" "$SHARE/sources.new/" 2>/dev/null || cp "$f" "$SHARE/sources.new/"; }
+  # one or the ISO's import (no second copy).
+  rm -rf "$sh/sources.new"; mkdir -p "$sh/sources.new"
+  for f in "$src"/sources/install.*; do
+    [ -f "$f" ] && { ln "$f" "$sh/sources.new/" 2>/dev/null || cp "$f" "$sh/sources.new/"; }
   done
-  if [ -z "$(ls "$SHARE/sources.new" 2>/dev/null)" ]; then
-    [ -n "$iso" ] || { rm -rf "$new" "$SHARE/sources.new"; die "$src_label has no sources/install.wim"; }
+  if [ -z "$(ls "$sh/sources.new" 2>/dev/null)" ]; then
+    [ -n "${is_iso[$key]}" ] || { rm -rf "$new" "$sh/sources.new"; warn "$name has no sources/install.wim; it is not in the menu"; return 1; }
     # No install image: a WinPE with a deployment of its own (OSDCloud, for example). Its
     # startup (startnet.cmd, or its own winpeshl.ini) decides what happens.
     mkdir -p "$new/own"
@@ -180,35 +203,77 @@ extract_base(){
     kind=WinPE; grep -qis 'OSDCloud' "$new/own"/* && kind=OSDCloud
     echo "$kind" > "$new/own-pe"
     ls "$new/own" | grep -qix 'winpeshl.ini' && echo winpeshl >> "$new/own-pe"
-    log "$src_label has no install image: serving its $kind WinPE, which runs its own deployment"
+    log "$name has no install image: its entry starts its $kind WinPE, which runs its own deployment"
     log "  for it, the answer file, the first-logon software stage, the enrollment package and the firmware-installer block don't apply"
   fi
   # A modified Windows ISO (Tiny11, AtlasOS, ...) can carry an answer file and Setup files of
   # its own; Microsoft's media has neither. They're kept to be served as the ISO's own.
-  if [ -n "$iso" ] && [ ! -f "$new/own-pe" ]; then
+  if [ -n "${is_iso[$key]}" ] && [ ! -f "$new/own-pe" ]; then
     media_get "$new/own-setup" autounattend.xml 'sources/$oem$'
-    [ -f "$new/own-setup/autounattend.xml" ] && log "$src_label carries its own answer file$([ -d "$new/own-setup/sources/\$oem\$" ] && echo " and Setup files (\$OEM\$)")"
+    [ -f "$new/own-setup/autounattend.xml" ] && log "$name carries its own answer file$([ -d "$new/own-setup/sources/\$oem\$" ] && echo " and Setup files (\$OEM\$)")"
   fi
-  echo "$src_stamp" > "$new/.src-stamp"
-  rm -rf "$BASE"; mv "$new" "$BASE"
-  rm -rf "$SHARE/sources.old"; [ -d "$SHARE/sources" ] && mv "$SHARE/sources" "$SHARE/sources.old"
-  mv "$SHARE/sources.new" "$SHARE/sources"; rm -rf "$SHARE/sources.old"
-  [ -f "$BASE/own-pe" ] || log "install image: $(cd "$SHARE/sources" && ls | paste -sd' ')"
+  echo "${src_stamp[$key]}, layout $BASE_LAYOUT" > "$new/.src-stamp"
+  rm -rf "$base"; mv "$new" "$base"
+  rm -rf "$sh/sources.old"; [ -d "$sh/sources" ] && mv "$sh/sources" "$sh/sources.old"
+  mv "$sh/sources.new" "$sh/sources"; rm -rf "$sh/sources.old"
+  [ -f "$base/own-pe" ] || log "$name: install image $(cd "$sh/sources" && ls | paste -sd' ')"
 }
-[ "$(cat "$BASE/.src-stamp" 2>/dev/null)" = "$src_stamp" ] && [ -d "$SHARE/sources" ] || extract_base
-own_pe=$(head -n1 "$BASE/own-pe" 2>/dev/null)   # OSDCloud | WinPE: a WinPE with its own deployment
+ok=()
+for k in "${keys[@]}"; do
+  if [ "$(cat "$IMAGES/$k/.src-stamp" 2>/dev/null)" = "${src_stamp[$k]}, layout $BASE_LAYOUT" ] \
+     && { [ -d "$SHARE/$k/sources" ] || [ -f "$IMAGES/$k/own-pe" ]; }; then ok+=("$k")
+  elif extract_base "$k"; then ok+=("$k"); fi
+done
+keys=("${ok[@]}")
+[ ${#keys[@]} -gt 0 ] || die "none of the images could be read; the previous content stays in place"
+# What no longer is an image goes: its folders, its WinPE (and the layout before multi-image).
+for d in "$IMAGES"/* "$SHARE"/*; do
+  [ -e "$d" ] || continue; b=$(basename "$d"); keep=""
+  for k in "${keys[@]}"; do [ "$b" = "$k" ] && keep=1; done
+  [ -n "$keep" ] || rm -rf "$d"
+done
+for f in "$TFTP"/sources/*.wim "$TFTP"/sources/.*.wim.fp; do
+  [ -e "$f" ] || continue; b=$(basename "$f"); b=${b#.}; b=${b%.fp}; b=${b%.wim}; keep=""
+  for k in "${keys[@]}"; do [ "$b" = "${wim[$k]}" ] && keep=1; done
+  [ -n "$keep" ] || rm -f "$f"
+done
+rm -rf "$SERVE/base"
+own_pe_of(){ head -n1 "$IMAGES/$1/own-pe" 2>/dev/null; }   # OSDCloud | WinPE: a WinPE with its own deployment
+old_boot(){ [ ! -f "$IMAGES/$1/bm/2023/bootmgfw.efi" ]; }   # only boot files signed for the 2011 certificates
+
+# Images with only 2011-signed boot files boot under either boot manager (the boot manager, not
+# the firmware, checks WinPE's loader), but Microsoft is retiring those certificates.
+for k in "${keys[@]}"; do
+  old_boot "$k" && warn "$(long "$k") has only boot files signed for Microsoft's 2011 Secure Boot certificates, which Microsoft is retiring (KB5025885). It is served, marked in the menu; rebuild it from current Windows 11 media (for a WinPE such as OSDCloud's, with a current ADK)"
+done
+
+# The preferred image: what AUTO_INSTALL=true installs, and the menu's highlighted entry.
+pref_raw="${PREFERRED_ISO:-default}"; pref="${pref_raw,,}"; pref="${pref//[[:space:]]/}"; pref="${pref%.iso}"
+preferred=""
+if [ -z "$pref" ] || [ "$pref" = default ]; then
+  for k in "${keys[@]}"; do [ "$k" = windows ] && preferred=windows; done
+  [ -n "$preferred" ] || { preferred="${keys[0]}"; [ ${#keys[@]} -gt 1 ] && log "PREFERRED_ISO=default, but Windows isn't downloaded: the menu's default is $(long "$preferred"), the first ISO by name"; }
+else
+  for k in "${keys[@]}"; do [ -n "${is_iso[$k]}" ] && [ "${label[$k],,}" = "$pref" ] && preferred="$k"; done
+  [ -n "$preferred" ] || { preferred="${keys[0]}"; warn "PREFERRED_ISO='$pref_raw' is not an ISO in the menu; the default is $(long "$preferred")"; }
+fi
 
 # ---------------------------------------------------------------- boot managers
+# One boot manager starts every entry: each era's from the first image that has it (the
+# downloaded Windows first). Its media also gives the boot configuration's template and the
+# boot files every entry shares.
 want=$(setting_choice BOOT_MANAGER 2023 2023 2011)
 other=$([ "$want" = 2023 ] && echo 2011 || echo 2023)
-if [ ! -f "$BASE/bm/$want/bootmgfw.efi" ]; then
-  warn "the media has no boot manager for the $want certificates; serving the $other one to every device"
+era_src(){ local k; for k in "${keys[@]}"; do [ -f "$IMAGES/$k/bm/$1/bootmgfw.efi" ] && { echo "$k"; return; }; done; }
+if [ -z "$(era_src "$want")" ]; then
+  warn "no image has a boot manager for the $want certificates; serving the $other one to every device"
   want=$other; other=""
-elif [ ! -f "$BASE/bm/$other/bootmgfw.efi" ]; then other=""; fi
-serve_signed(){  # serve_signed SRC ERA NAME: SRC/ERA's file and its text resources as NAME (none: removed)
-  local src="$BASE/$1/$2" name="$3" d
-  local file="$src/${name/-fallback/}"
-  if [ -z "$2" ] || [ ! -f "$file" ]; then rm -f "$TFTP/$name" "$TFTP"/*/"$name.mui"; return; fi
+elif [ -z "$(era_src "$other")" ]; then other=""; fi
+primary=$(era_src "$want")
+serve_signed(){  # serve_signed SRC ERA NAME: an image's SRC/ERA file and its text resources as NAME (none: removed)
+  local name="$3" d k src file
+  k=$([ -n "$2" ] && era_src "$2"); src="$IMAGES/$k/$1/$2"; file="$src/${name/-fallback/}"
+  if [ -z "$2" ] || [ -z "$k" ] || [ ! -f "$file" ]; then rm -f "$TFTP/$name" "$TFTP"/*/"$name.mui"; return; fi
   put "$file" "$TFTP/$name"
   for d in "$src/mui"/*/; do
     [ -d "$d" ] && put "$d$(ls "$d" | head -n1)" "$TFTP/$(basename "$d")/$name.mui"
@@ -218,13 +283,17 @@ serve_signed bm "$want" bootmgfw.efi
 serve_signed bm "$other" bootmgfw-fallback.efi
 serve_signed wds "$want" wdsmgfw.efi
 serve_signed wds "$other" wdsmgfw-fallback.efi
-put "$BASE/iso/boot/boot.sdi" "$TFTP/boot/boot.sdi"
-for f in "$BASE/iso/efi/microsoft/boot/fonts"/*; do [ -f "$f" ] && put "$f" "$TFTP/efi/microsoft/boot/fonts/$(basename "$f")"; done
+put "$IMAGES/$primary/iso/boot/boot.sdi" "$TFTP/boot/boot.sdi"
+for f in "$IMAGES/$primary/iso/efi/microsoft/boot/fonts"/*; do [ -f "$f" ] && put "$f" "$TFTP/efi/microsoft/boot/fonts/$(basename "$f")"; done
 
 # ---------------------------------------------------------------- boot configuration (BCD)
+# The template's WinPE entry, copied once per image: the copy for an ISO boots its own WinPE
+# (\sources\<pe>.wim in place of \sources\boot.wim, the same length, in the entry's device
+# elements), and is named for the image.
 setting_bool AUTO_INSTALL false && mode=auto || mode=menu   # AUTO_INSTALL=true: install without asking
 utf16hex(){ printf '%s' "$1" | iconv -t UTF-16LE | od -An -v -tx1 | tr -s ' \n' ',' | sed 's/^,//; s/,$//'; }
-bcd=$(mktemp); cp "$BASE/iso/efi/microsoft/boot/bcd" "$bcd"
+guid_of(){ local h; h=$(printf '%s' "$1" | md5sum); echo "{${h:0:8}-${h:8:4}-${h:12:4}-${h:16:4}-${h:20:12}}"; }
+bcd=$(mktemp); cp "$IMAGES/$primary/iso/efi/microsoft/boot/bcd" "$bcd"
 def=$(hivexget "$bcd" "\\Objects\\$BOOTMGR_GUID\\Elements\\23000003" Element 2>/dev/null | tr -d '\0')
 [[ "$def" =~ ^\{[0-9a-f-]{36}\}$ ]] || { rm -f "$bcd"; die "the media's boot configuration has no default entry"; }
 # The RAM disk options of the WinPE entry: the GUID that opens its device element (11000001).
@@ -232,14 +301,41 @@ g=$(hivexget "$bcd" "\\Objects\\$def\\Elements\\11000001" Element 2>/dev/null | 
 ramdisk=""; [ ${#g} = 32 ] && ramdisk="{${g:6:2}${g:4:2}${g:2:2}${g:0:2}-${g:10:2}${g:8:2}-${g:14:2}${g:12:2}-${g:16:4}-${g:20:12}}"
 hivexget "$bcd" "\\Objects\\$ramdisk\\Elements\\32000004" Element >/dev/null 2>&1 \
   || { ramdisk=""; warn "the media's boot configuration has no RAM disk options; WinPE loads without a TFTP window"; }
+# The entry as .reg text, continuation lines joined.
+entry=$(hivexregedit --export "$bcd" "\\Objects\\$def" 2>/dev/null | sed ':a;/\\$/N;s/\\\n *//;ta' | sed '/^Windows Registry/d')
+grep -qi "$(utf16hex boot.wim)" <<<"$entry" || { rm -f "$bcd"; die "the media's boot entry doesn't name sources\\boot.wim"; }
+describe(){  # the menu text of an image's entry (the boot manager shows about 70 characters)
+  local k="$1" n d
+  n=${label[$k]:0:40}
+  if [ -n "$(own_pe_of "$k")" ]; then d="Start $n (its own deployment)"
+  elif [ ${#keys[@]} -eq 1 ]; then d="Install Windows (erases this computer's disk)"
+  else d="Install $n (erases the disk)"; fi
+  old_boot "$k" && d="$d - 2011 boot files"
+  echo "$d"
+}
+order=""
 {
   echo 'Windows Registry Editor Version 5.00'
   echo
   # No Tools section (Windows Memory Diagnostic is not served).
   echo "[-\\Objects\\$BOOTMGR_GUID\\Elements\\24000010]"
   echo
-  echo "[\\Objects\\$def\\Elements\\12000004]"
-  echo "\"Element\"=hex(1):$(utf16hex "Install Windows (erases this computer's disk)"),00,00"
+  echo "[-\\Objects\\$def]"
+  echo
+  for k in "${keys[@]}"; do
+    id=$(guid_of "$k")
+    sed -e "s/$def/$id/g" -e "s/$(utf16hex boot.wim)/$(utf16hex "${wim[$k]}.wim")/g" <<<"$entry"
+    echo
+    echo "[\\Objects\\$id\\Elements\\12000004]"
+    echo "\"Element\"=hex(1):$(utf16hex "$(describe "$k")"),00,00"
+    echo
+    order+="$(utf16hex "$id"),00,00,"
+  done
+  echo "[\\Objects\\$BOOTMGR_GUID\\Elements\\23000003]"
+  echo "\"Element\"=hex(1):$(utf16hex "$(guid_of "$preferred")"),00,00"
+  echo
+  echo "[\\Objects\\$BOOTMGR_GUID\\Elements\\24000001]"
+  echo "\"Element\"=hex(7):${order}00,00"
   echo
   if [ -n "$ramdisk" ]; then
     # The TFTP window for WinPE (element 0x35000008, RamdiskTftpWindowSize), used when WDS's
@@ -259,7 +355,7 @@ hivexget "$bcd" "\\Objects\\$ramdisk\\Elements\\32000004" Element >/dev/null 2>&
 hivexregedit --merge "$bcd" "$WORK/bcd.reg" >/dev/null 2>&1 || { rm -f "$bcd"; die "could not edit the boot configuration"; }
 put "$bcd" "$TFTP/boot/bcd"; rm -f "$bcd"
 
-# ---------------------------------------------------------------- answer file
+# ---------------------------------------------------------------- your answer file
 rc=0; answer=$(answer_pick "$ANSWER_DIR") || rc=$?
 [ $rc -eq 2 ] && log "several answer files and none named autounattend.xml; serving Windows Setup without one"
 # A Schneegans answer file is served as the generator last rebuilt it from its first-comment
@@ -270,55 +366,10 @@ if [ -n "$answer" ] && [ -f "$SCHNEEGANS_DIR/autounattend.xml" ] && link=$(schne
   answer="$SCHNEEGANS_DIR/autounattend.xml"
 fi
 unset link
-# A modified Windows ISO's own answer file (Tiny11, AtlasOS, ...) is how its project installs
-# it, so it's used over yours unless PREFER_ISO_ANSWER_FILE=false (and when you have none).
-# A project's unchanged stock file (iso-import's list, by SHA-256: Tiny11's, whose changes are
-# in the image) only answers Setup's own questions, so yours is used over it.
-iso_answer=""
-if [ -z "$own_pe" ] && [ -f "$BASE/own-setup/autounattend.xml" ]; then
-  stock=""; [ -n "$answer" ] && [ -f "$ISO_IMAGES/stock-answer-files.txt" ] \
-    && stock=$(awk -v h="$(answer_sha "$BASE/own-setup/autounattend.xml")" '$1 == h {print $2; exit}' "$ISO_IMAGES/stock-answer-files.txt")
-  if [ -n "$stock" ]; then
-    log "answer file: yours, $(basename "$answer"); the one inside $src_label is $stock's stock file, which only answers Windows Setup's questions ($stock's changes are in the image)"
-  elif [ -z "$answer" ] || setting_bool PREFER_ISO_ANSWER_FILE true; then
-    iso_answer="$BASE/own-setup/autounattend.xml"
-    log "answer file: the one inside $src_label$([ -n "$answer" ] && echo "; yours ($(basename "$answer")) is not used (set PREFER_ISO_ANSWER_FILE=false to use yours)")"
-    answer="$iso_answer"
-  else
-    log "answer file: yours, $(basename "$answer"), over the one inside $src_label (PREFER_ISO_ANSWER_FILE=false)"
-  fi
-fi
-served="$WORK/autounattend.xml"
-if [ -n "$own_pe" ]; then
-  rm -f "$served"; runner=own   # its own deployment: no Windows Setup, no answer file
-elif [ -n "$answer" ]; then
-  opts=(--block-wpbt)
-  if [ -f "$STAGE_SRC/\$OEM\$/\$\$/Setup/Scripts/wimguardium-software.ps1" ]; then
-    opts+=(--first-logon "$(wimguardium-software-args --command 2>/dev/null)")
-  fi
-  rc=0; res=$(answerfile-build "${opts[@]}" "$answer" "$served") || rc=$?
-  case $rc in
-    0) [[ "$res" == changed* ]] && log "answer file: served copy updated (${res#changed })" ;;
-    3) put "$answer" "$served" ;;
-    *) cp "$answer" "$served"; warn "serving $(basename "$answer") without the additions" ;;
-  esac
-  chmod 0644 "$served"
-  # Schneegans files install through their own pe.cmd, which wpeinit runs; any other answer
-  # file goes through Windows Setup.
-  grep -qF 'X:\pe.cmd' "$served" && runner=pe || runner=setup
-else
-  rm -f "$served"; runner=none
-fi
-
-# The container applies provisioning packages itself (first-logon stage); an answer file that
-# applies them too would apply each one twice.
-if [ -f "$served" ] && grep -qi 'Install-ProvisioningPackage' "$served"; then
-  warn "$(basename "$answer") applies a provisioning package itself; WIMguardium applies the packages in /config/provisioning, so remove that step from the answer file"
-fi
 
 # ---------------------------------------------------------------- drivers and custom files
 # WinPE's drivers: the Intel RST/VMD set and yours (storage and network drivers are needed
-# before the share is reachable), gathered into one folder for WinPE.
+# before the share is reachable), gathered into one folder for every WinPE.
 drivers="$WORK/winpe-drivers"; rm -rf "$drivers"
 if [ -d "$INTEL_DRIVERS" ] || [ -d "$CUSTOM/\$WinPEDriver\$" ]; then
   mkdir -p "$drivers"
@@ -326,148 +377,205 @@ if [ -d "$INTEL_DRIVERS" ] || [ -d "$CUSTOM/\$WinPEDriver\$" ]; then
   [ -d "$CUSTOM/\$WinPEDriver\$" ] && rsync -a "$CUSTOM/\$WinPEDriver\$/" "$drivers/"
   [ -n "$(find "$drivers" -type f | head -n1)" ] || rm -rf "$drivers"
 fi
-
-# The share: the first-logon stage and your custom files ($OEM$, $WinPEPackage$), mirrored so
-# removed files disappear too. Nothing reads them in a WinPE with its own deployment.
+# $OEM$ (the first-logon stage and your custom files), mirrored once so removed files disappear
+# too, then hard-linked into each image's share folder.
 oem_src=()
 [ -d "$STAGE_SRC/\$OEM\$" ] && oem_src+=("$STAGE_SRC/\$OEM\$/")
 [ -d "$CUSTOM/\$OEM\$" ] && oem_src+=("$CUSTOM/\$OEM\$/")
-[ -n "$own_pe" ] && oem_src=()
-# With the ISO's own answer file, the ISO's own Setup files ($OEM$) go in too, on top: where
-# both have the same file, the ISO's is kept.
-iso_oem=""; [ -n "$iso_answer" ] && [ -d "$BASE/own-setup/sources/\$oem\$" ] && iso_oem="$BASE/own-setup/sources/\$oem\$/"
-if [ ${#oem_src[@]} -gt 0 ] || [ -n "$iso_oem" ]; then
-  mkdir -p "$SHARE/\$OEM\$"
-  if [ ${#oem_src[@]} -gt 0 ]; then rsync -a --copy-dirlinks --delete "${oem_src[@]}" "$SHARE/\$OEM\$/"
-  else find "$SHARE/\$OEM\$" -mindepth 1 -delete; fi
-  if [ -n "$iso_oem" ]; then
-    # Read from the ISO in lower case, so each folder is matched to an existing one whatever
-    # its case (Windows doesn't tell Setup from setup).
-    both=""
-    while IFS= read -r f; do
-      dest="$SHARE/\$OEM\$"
-      IFS=/ read -ra parts <<< "${f#./}"
-      for p in "${parts[@]}"; do
-        m=$(find "$dest" -mindepth 1 -maxdepth 1 -iname "$p" -print -quit 2>/dev/null)
-        dest="${m:-$dest/$p}"
-      done
-      [ -e "$dest" ] && both+=" ${f#./}"
-      mkdir -p "$(dirname "$dest")" && cp -f "$iso_oem/$f" "$dest"
-    done < <(cd "$iso_oem" && find . -type f)
-    [ -n "$both" ] && warn "$src_label's \$OEM\$ replaces WIMguardium's copy of:$both"
-  fi
-  # Windows Setup reads $OEM$ only next to itself, in WinPE's 512 MB working space (start.cmd
-  # copies it there); answer files that install through pe.cmd copy it from the share.
-  oem_mb=$(du -sm "$SHARE/\$OEM\$" | cut -f1)
-  [ "$runner" != pe ] && [ "$oem_mb" -gt 400 ] \
-    && warn "\$OEM\$ is $oem_mb MB: Windows Setup copies it into WinPE's 512 MB working space, which it may not fit; keep large installers out of it"
-else rm -rf "$SHARE/\$OEM\$"; fi
-if [ -z "$own_pe" ] && [ -d "$CUSTOM/\$WinPEPackage\$" ]; then mkdir -p "$SHARE/\$WinPEPackage\$"; rsync -a --delete "$CUSTOM/\$WinPEPackage\$/" "$SHARE/\$WinPEPackage\$/"
-else rm -rf "$SHARE/\$WinPEPackage\$"; fi
-if [ -f "$served" ]; then put "$served" "$SHARE/autounattend.xml"; else rm -f "$SHARE/autounattend.xml"; fi
-chmod -R a+rX "$SHARE" "$TFTP"
-
-# ---------------------------------------------------------------- WinPE (boot.wim)
+if [ ${#oem_src[@]} -gt 0 ]; then mkdir -p "$OEM_MASTER"; rsync -a --copy-dirlinks --delete "${oem_src[@]}" "$OEM_MASTER/"
+else rm -rf "$OEM_MASTER"; fi
 [ -s "$SMB_PASS_FILE" ] || die "no share password at $SMB_PASS_FILE"
 pass=$(cat "$SMB_PASS_FILE")
-# Schneegans' pe.cmd adds the drivers in X:\$WinPEDriver$ to the new Windows. Windows Setup
-# imports that folder itself as well, which fails for drivers already loaded (and is not needed:
-# it carries drivers loaded in WinPE into the new Windows), so for Setup they go elsewhere.
-if [ "$runner" = pe ]; then pe_drv='X:\$WinPEDriver$' pe_drv_wim='/$WinPEDriver$'
-else pe_drv='X:\pxe\drivers' pe_drv_wim='/pxe/drivers'; fi
-pe="$WORK/pe"; rm -rf "$pe"; mkdir -p "$pe/pxe"
-img=$(cd "$SHARE/sources" && ls | grep -iE '^install\.(wim|esd|swm)$' | head -n1)
-if [ "$runner" = own ]; then
-  # Its own startup, as WinPE runs it without a winpeshl.ini (cmd /k startnet.cmd), with the
-  # WinPE drivers loaded first.
+
+# ---------------------------------------------------------------- each image
+# stage_image KEY: its answer file, its share folder and its WinPE. Sets runner[KEY].
+declare -A runner
+stage_image(){
+  local k="$1" name base="$IMAGES/$1" sh="$SHARE/$1" own_pe ans iso_answer="" stock served opts rc res
+  local iso_oem both f dest parts p m oem_mb pe_drv pe_drv_wim pe img want_fp out sname cname
+  name=$(long "$k"); own_pe=$(own_pe_of "$k"); sname="${share_name[$k]}"; ans="$answer"
+  cname=$(tr -d '&|<>^%"!' <<<"$name")   # for start.cmd: no characters cmd treats specially
+  mkdir -p "$WORK/$k" "$sh"
+  # A modified Windows ISO's own answer file (Tiny11, AtlasOS, ...) is how its project installs
+  # it, so it's used over yours unless PREFER_ISO_ANSWER_FILE=false (and when you have none).
+  # A project's unchanged stock file (iso-import's list, by SHA-256: Tiny11's, whose changes are
+  # in the image) only answers Setup's own questions, so yours is used over it.
+  if [ -z "$own_pe" ] && [ -f "$base/own-setup/autounattend.xml" ]; then
+    stock=""; [ -n "$ans" ] && [ -f "$ISO_IMAGES/stock-answer-files.txt" ] \
+      && stock=$(awk -v h="$(answer_sha "$base/own-setup/autounattend.xml")" '$1 == h {print $2; exit}' "$ISO_IMAGES/stock-answer-files.txt")
+    if [ -n "$stock" ]; then
+      log "$name: answer file: yours, $(basename "$ans"); the one inside it is $stock's stock file, which only answers Windows Setup's questions ($stock's changes are in the image)"
+    elif [ -z "$ans" ] || setting_bool PREFER_ISO_ANSWER_FILE true; then
+      iso_answer="$base/own-setup/autounattend.xml"
+      log "$name: answer file: its own$([ -n "$ans" ] && echo "; yours ($(basename "$ans")) is not used for it (set PREFER_ISO_ANSWER_FILE=false to use yours)")"
+      ans="$iso_answer"
+    else
+      log "$name: answer file: yours, $(basename "$ans"), over its own (PREFER_ISO_ANSWER_FILE=false)"
+    fi
+  fi
+  served="$WORK/$k/autounattend.xml"
+  if [ -n "$own_pe" ]; then
+    rm -f "$served"; runner[$k]=own   # its own deployment: no Windows Setup, no answer file
+  elif [ -n "$ans" ]; then
+    opts=(--block-wpbt)
+    if [ -f "$STAGE_SRC/\$OEM\$/\$\$/Setup/Scripts/wimguardium-software.ps1" ]; then
+      opts+=(--first-logon "$(wimguardium-software-args --command 2>/dev/null)")
+    fi
+    rc=0; res=$(answerfile-build "${opts[@]}" "$ans" "$served") || rc=$?
+    case $rc in
+      0) [[ "$res" == changed* ]] && log "$name: answer file: served copy updated (${res#changed })" ;;
+      3) put "$ans" "$served" ;;
+      *) cp "$ans" "$served"; warn "$name: serving $(basename "$ans") without the additions" ;;
+    esac
+    chmod 0644 "$served"
+    # Schneegans files install through their own pe.cmd, which wpeinit runs; any other answer
+    # file goes through Windows Setup.
+    grep -qF 'X:\pe.cmd' "$served" && runner[$k]=pe || runner[$k]=setup
+    # The container applies provisioning packages itself (first-logon stage); an answer file
+    # that applies them too would apply each one twice.
+    grep -qi 'Install-ProvisioningPackage' "$served" \
+      && warn "$name: $(basename "$ans") applies a provisioning package itself; WIMguardium applies the packages in /config/provisioning, so remove that step from the answer file"
+  else
+    rm -f "$served"; runner[$k]=none
+  fi
+
+  # The share folder: $OEM$ hard-linked from the one copy (nothing reads it in a WinPE with its
+  # own deployment). With the ISO's own answer file, the ISO's own Setup files ($OEM$) go in
+  # too, on top: where both have the same file, the ISO's is kept.
+  iso_oem=""; [ -n "$iso_answer" ] && [ -d "$base/own-setup/sources/\$oem\$" ] && iso_oem="$base/own-setup/sources/\$oem\$/"
+  if [ -z "$own_pe" ] && { [ -d "$OEM_MASTER" ] || [ -n "$iso_oem" ]; }; then
+    mkdir -p "$sh/\$OEM\$"
+    if [ -d "$OEM_MASTER" ]; then rsync -a --delete --link-dest="$OEM_MASTER/" "$OEM_MASTER/" "$sh/\$OEM\$/"
+    else find "$sh/\$OEM\$" -mindepth 1 -delete; fi
+    if [ -n "$iso_oem" ]; then
+      # Read from the ISO in lower case, so each folder is matched to an existing one whatever
+      # its case (Windows doesn't tell Setup from setup). A file replaced is unlinked first: the
+      # others are hard links to the one copy.
+      both=""
+      while IFS= read -r f; do
+        dest="$sh/\$OEM\$"
+        IFS=/ read -ra parts <<< "${f#./}"
+        for p in "${parts[@]}"; do
+          m=$(find "$dest" -mindepth 1 -maxdepth 1 -iname "$p" -print -quit 2>/dev/null)
+          dest="${m:-$dest/$p}"
+        done
+        [ -e "$dest" ] && both+=" ${f#./}"
+        mkdir -p "$(dirname "$dest")" && cp -f --remove-destination "$iso_oem/$f" "$dest"
+      done < <(cd "$iso_oem" && find . -type f)
+      [ -n "$both" ] && warn "$name's \$OEM\$ replaces WIMguardium's copy of:$both"
+    fi
+    # Windows Setup reads $OEM$ only next to itself, in WinPE's 512 MB working space (start.cmd
+    # copies it there); answer files that install through pe.cmd copy it from the share.
+    oem_mb=$(du -sm "$sh/\$OEM\$" | cut -f1)
+    [ "${runner[$k]}" != pe ] && [ "$oem_mb" -gt 400 ] \
+      && warn "$name: \$OEM\$ is $oem_mb MB: Windows Setup copies it into WinPE's 512 MB working space, which it may not fit; keep large installers out of it"
+  else rm -rf "$sh/\$OEM\$"; fi
+  if [ -z "$own_pe" ] && [ -d "$CUSTOM/\$WinPEPackage\$" ]; then mkdir -p "$sh/\$WinPEPackage\$"; rsync -a --delete "$CUSTOM/\$WinPEPackage\$/" "$sh/\$WinPEPackage\$/"
+  else rm -rf "$sh/\$WinPEPackage\$"; fi
+  if [ -f "$served" ]; then put "$served" "$sh/autounattend.xml"; else rm -f "$sh/autounattend.xml"; fi
+
+  # WinPE. Schneegans' pe.cmd adds the drivers in X:\$WinPEDriver$ to the new Windows. Windows
+  # Setup imports that folder itself as well, which fails for drivers already loaded (and is not
+  # needed: it carries drivers loaded in WinPE into the new Windows), so for Setup they go elsewhere.
+  if [ "${runner[$k]}" = pe ]; then pe_drv='X:\$WinPEDriver$' pe_drv_wim='/$WinPEDriver$'
+  else pe_drv='X:\pxe\drivers' pe_drv_wim='/pxe/drivers'; fi
+  pe="$WORK/$k/pe"; rm -rf "$pe"; mkdir -p "$pe/pxe"
+  img=$(cd "$sh/sources" 2>/dev/null && ls | grep -iE '^install\.(wim|esd|swm)$' | head -n1)
+  if [ "${runner[$k]}" = own ]; then
+    # Its own startup, as WinPE runs it without a winpeshl.ini (cmd /k startnet.cmd), with the
+    # WinPE drivers loaded first.
+    {
+      echo '@echo off'
+      echo "if exist $pe_drv ("
+      echo '  echo *** Loading drivers ***'
+      echo "  for /R $pe_drv %%f in (*.inf) do drvload.exe \"%%f\" >nul 2>&1"
+      echo ')'
+      echo 'call %SYSTEMROOT%\System32\startnet.cmd'
+    } | sed 's/$/\r/' > "$pe/pxe/start.cmd"
+  else
   {
     echo '@echo off'
+    echo "title Windows network install: $cname"
+    echo 'echo.'
+    echo "echo  $cname: network install from \\\\$SERVER_IP\\$sname"
+    echo 'echo.'
     echo "if exist $pe_drv ("
     echo '  echo *** Loading drivers ***'
     echo "  for /R $pe_drv %%f in (*.inf) do drvload.exe \"%%f\" >nul 2>&1"
     echo ')'
-    echo 'call %SYSTEMROOT%\System32\startnet.cmd'
-  } | sed 's/$/\r/' > "$pe/pxe/start.cmd"
-else
-{
-  echo '@echo off'
-  echo 'title Windows network install'
-  echo 'echo.'
-  echo "echo  Windows network install from \\\\$SERVER_IP\\install"
-  echo 'echo.'
-  echo "if exist $pe_drv ("
-  echo '  echo *** Loading drivers ***'
-  echo "  for /R $pe_drv %%f in (*.inf) do drvload.exe \"%%f\" >nul 2>&1"
-  echo ')'
-  echo 'echo *** Starting networking ***'
-  echo 'wpeinit'
-  echo 'wpeutil WaitForNetwork >nul 2>&1'
-  echo 'set n=0'
-  echo ':map'
-  echo "net use Z: \\\\$SERVER_IP\\install /user:pxe $pass >nul 2>&1 && goto mapped"
-  echo 'set /a n+=1'
-  echo 'if %n% GEQ 40 goto nomap'
-  echo 'ping -n 4 127.0.0.1 >nul'
-  echo 'goto map'
-  echo ':nomap'
-  echo 'echo.'
-  echo "echo Could not reach the install share \\\\$SERVER_IP\\install."
-  echo 'echo If no address is listed below, WinPE has no driver for this network adapter:'
-  echo 'echo add one under injection\custom\$WinPEDriver$ on the server.'
-  echo 'ipconfig'
-  echo 'goto :eof'
-  echo ':mapped'
-  echo 'echo *** Install share connected as Z: ***'
-  # Windows Setup copies $OEM$ (the first-logon stage, your custom files) into Windows only from
-  # next to itself.
-  if [ "$runner" = setup ] || [ "$runner" = none ]; then
-    echo 'if not exist Z:\$OEM$ goto setup'
-    echo 'xcopy Z:\$OEM$ X:\sources\$OEM$ /e /i /h /q /y >nul && goto setup'
+    echo 'echo *** Starting networking ***'
+    echo 'wpeinit'
+    echo 'wpeutil WaitForNetwork >nul 2>&1'
+    echo 'set n=0'
+    echo ':map'
+    echo "net use Z: \\\\$SERVER_IP\\$sname /user:pxe $pass >nul 2>&1 && goto mapped"
+    echo 'set /a n+=1'
+    echo 'if %n% GEQ 40 goto nomap'
+    echo 'ping -n 4 127.0.0.1 >nul'
+    echo 'goto map'
+    echo ':nomap'
     echo 'echo.'
-    echo 'echo Could not copy the Setup files ($OEM$) into WinPE: they are larger than its working space.'
+    echo "echo Could not reach the install share \\\\$SERVER_IP\\$sname."
+    echo 'echo If no address is listed below, WinPE has no driver for this network adapter:'
+    echo 'echo add one under injection\custom\$WinPEDriver$ on the server.'
+    echo 'ipconfig'
     echo 'goto :eof'
-    echo ':setup'
-  fi
-  case "$runner" in
-    pe)
-      echo 'wpeinit -unattend:X:\pxe\unattend.xml'
+    echo ':mapped'
+    echo 'echo *** Install share connected as Z: ***'
+    # Windows Setup copies $OEM$ (the first-logon stage, your custom files) into Windows only
+    # from next to itself.
+    if [ "${runner[$k]}" = setup ] || [ "${runner[$k]}" = none ]; then
+      echo 'if not exist Z:\$OEM$ goto setup'
+      echo 'xcopy Z:\$OEM$ X:\sources\$OEM$ /e /i /h /q /y >nul && goto setup'
       echo 'echo.'
-      echo 'echo The answer file finished without restarting the computer; see the messages above.' ;;
-    setup)
-      # A network-booted WinPE makes Setup look for a WDS server; the boot packet it reads it from
-      # is not needed once the share is connected.
-      echo 'reg delete HKLM\SYSTEM\CurrentControlSet\Control\PXE /f >nul 2>&1'
-      echo "X:\\sources\\setup.exe /unattend:X:\\pxe\\unattend.xml /installfrom:Z:\\sources\\$img" ;;
-    none)
-      echo 'reg delete HKLM\SYSTEM\CurrentControlSet\Control\PXE /f >nul 2>&1'
-      echo "X:\\sources\\setup.exe /installfrom:Z:\\sources\\$img" ;;
-  esac
-} | sed 's/$/\r/' > "$pe/pxe/start.cmd"
-fi
-[ -f "$served" ] && cp "$served" "$pe/pxe/unattend.xml"
-printf '[LaunchApps]\r\n%%SYSTEMROOT%%\\System32\\cmd.exe, /k %%SYSTEMDRIVE%%\\pxe\\start.cmd\r\n' > "$pe/winpeshl.ini"
-want_fp=$( { echo "$src_stamp"; cat "$pe/pxe/"* "$pe/winpeshl.ini"; [ -d "$drivers" ] && tree_listing "$drivers"; } | fp )
-if [ "$(cat "$TFTP/sources/.boot.wim.fp" 2>/dev/null)" != "$want_fp" ] || [ ! -f "$TFTP/sources/boot.wim" ]; then
-  mkdir -p "$TFTP/sources"
-  cp "$BASE/winpe.wim" "$TFTP/sources/boot.wim.new"
-  if grep -qx winpeshl "$BASE/own-pe" 2>/dev/null; then
-    # It has its own winpeshl.ini (its startup): served exactly as it is.
-    log "its WinPE has its own winpeshl.ini: serving it unchanged (no WinPE drivers added)"
-  else
-    {
-      echo "add '$pe/pxe' /pxe"
-      echo "add '$pe/winpeshl.ini' /Windows/System32/winpeshl.ini"
-      [ -d "$drivers" ] && echo "add '$drivers' $pe_drv_wim"
-    } > "$WORK/wimupdate.txt"
-    wimupdate "$TFTP/sources/boot.wim.new" 1 < "$WORK/wimupdate.txt" >/dev/null \
-      || { rm -f "$TFTP/sources/boot.wim.new"; die "could not build WinPE"; }
+      echo 'echo Could not copy the Setup files ($OEM$) into WinPE: they are larger than its working space.'
+      echo 'goto :eof'
+      echo ':setup'
+    fi
+    case "${runner[$k]}" in
+      pe)
+        echo 'wpeinit -unattend:X:\pxe\unattend.xml'
+        echo 'echo.'
+        echo 'echo The answer file finished without restarting the computer; see the messages above.' ;;
+      setup)
+        # A network-booted WinPE makes Setup look for a WDS server; the boot packet it reads it
+        # from is not needed once the share is connected.
+        echo 'reg delete HKLM\SYSTEM\CurrentControlSet\Control\PXE /f >nul 2>&1'
+        echo "X:\\sources\\setup.exe /unattend:X:\\pxe\\unattend.xml /installfrom:Z:\\sources\\$img" ;;
+      none)
+        echo 'reg delete HKLM\SYSTEM\CurrentControlSet\Control\PXE /f >nul 2>&1'
+        echo "X:\\sources\\setup.exe /installfrom:Z:\\sources\\$img" ;;
+    esac
+  } | sed 's/$/\r/' > "$pe/pxe/start.cmd"
   fi
-  chmod 0644 "$TFTP/sources/boot.wim.new"
-  mv -f "$TFTP/sources/boot.wim.new" "$TFTP/sources/boot.wim"
-  echo "$want_fp" > "$TFTP/sources/.boot.wim.fp"
-  log "WinPE built ($(( $(stat -c %s "$TFTP/sources/boot.wim") / 1048576 )) MB; $([ "$runner" = own ] && echo "its own $own_pe startup" || echo "answer file: $runner")$([ -d "$drivers" ] && echo ", with drivers"))"
-fi
-rm -rf "$pe"
+  [ -f "$served" ] && cp "$served" "$pe/pxe/unattend.xml"
+  printf '[LaunchApps]\r\n%%SYSTEMROOT%%\\System32\\cmd.exe, /k %%SYSTEMDRIVE%%\\pxe\\start.cmd\r\n' > "$pe/winpeshl.ini"
+  out="$TFTP/sources/${wim[$k]}.wim"
+  want_fp=$( { echo "${src_stamp[$k]}, layout $BASE_LAYOUT"; cat "$pe/pxe/"* "$pe/winpeshl.ini"; [ -d "$drivers" ] && tree_listing "$drivers"; } | fp )
+  if [ "$(cat "$TFTP/sources/.${wim[$k]}.wim.fp" 2>/dev/null)" != "$want_fp" ] || [ ! -f "$out" ]; then
+    mkdir -p "$TFTP/sources"
+    cp "$base/winpe.wim" "$out.new"
+    if grep -qx winpeshl "$base/own-pe" 2>/dev/null; then
+      # It has its own winpeshl.ini (its startup): served exactly as it is.
+      log "$name: its WinPE has its own winpeshl.ini: serving it unchanged (no WinPE drivers added)"
+    else
+      {
+        echo "add '$pe/pxe' /pxe"
+        echo "add '$pe/winpeshl.ini' /Windows/System32/winpeshl.ini"
+        [ -d "$drivers" ] && echo "add '$drivers' $pe_drv_wim"
+      } > "$WORK/$k/wimupdate.txt"
+      wimupdate "$out.new" 1 < "$WORK/$k/wimupdate.txt" >/dev/null \
+        || { rm -f "$out.new"; warn "$name: could not build its WinPE; the previous one stays"; return 1; }
+    fi
+    chmod 0644 "$out.new"
+    mv -f "$out.new" "$out"
+    echo "$want_fp" > "$TFTP/sources/.${wim[$k]}.wim.fp"
+    log "$name: WinPE built ($(( $(stat -c %s "$out") / 1048576 )) MB; $([ "${runner[$k]}" = own ] && echo "its own $own_pe startup" || echo "answer file: ${runner[$k]}")$([ -d "$drivers" ] && echo ", with drivers"))"
+  fi
+  rm -rf "$pe"
+}
+for k in "${keys[@]}"; do stage_image "$k"; done
+chmod -R a+rX "$SHARE" "$TFTP"
 
 # ---------------------------------------------------------------- service configuration
 macs=()
@@ -506,13 +614,20 @@ echo "$SERVER_IP $TFTP" > "$SERVE/proxydhcp.args"
   echo "  printcap name = /dev/null"
   echo "  disable spoolss = yes"
   echo "  log level = 0"
-  echo "[install]"
-  echo "  path = $SHARE"
-  echo "  read only = yes"
-  echo "  browseable = no"
-  echo "  valid users = pxe"
-  echo "  veto files = /sources.new/sources.old/"
+  for k in "${keys[@]}"; do
+    [ "${runner[$k]:-}" = own ] && continue   # its own deployment reads nothing from the share
+    echo "[${share_name[$k]}]"
+    echo "  path = $SHARE/$k"
+    echo "  read only = yes"
+    echo "  browseable = no"
+    echo "  valid users = pxe"
+    echo "  veto files = /sources.new/sources.old/"
+  done
 } | write_atomic "$SERVE/smb.conf"
 echo "$want $([ -n "$other" ] && echo "$other")" > "$SERVE/.eras"
-log "serving $src_label$([ -n "$own_pe" ] && echo " (its own $own_pe deployment)") on $SERVER_IP: $([ "$mode" = auto ] && echo "installs without asking (AUTO_INSTALL=true)" || echo "menu, waits for Enter"), $want boot manager$([ -n "$other" ] && echo " ($other for the fallback list)")"
+for k in "${keys[@]}"; do echo "${wim[$k]}.wim $(long "$k")"; done | write_atomic "$SERVE/images.list"
+list=""; for k in "${keys[@]}"; do
+  list+="$(long "$k")$([ "$k" = "$preferred" ] && [ ${#keys[@]} -gt 1 ] && echo " (default)")$([ -n "$(own_pe_of "$k")" ] && echo " (its own $(own_pe_of "$k") deployment)")$(old_boot "$k" && echo " (2011 boot files)"), "
+done
+log "serving ${list%, } on $SERVER_IP: $([ "$mode" = auto ] && echo "installs $([ ${#keys[@]} -gt 1 ] && echo "$(long "$preferred") ")without asking (AUTO_INSTALL=true)" || echo "menu, waits for Enter"), $want boot manager$([ -n "$other" ] && echo " ($other for the fallback list)")"
 exit 0

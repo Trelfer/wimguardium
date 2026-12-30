@@ -26,6 +26,7 @@ set -u
 FALLBACK_DIR=/config/boot-fallback
 DIRECT_DIR=/config/boot-direct
 ERAS_FILE=/config/serve/.eras
+IMAGES_LIST=/config/serve/images.list   # WinPE file -> menu entry name (wimguardium-stage)
 GRACE=30
 RERUN=300   # seconds after its boot manager ran in which a client's re-download is ignored
 auto="${AUTO_FALLBACK:-false}"; auto="${auto,,}"
@@ -115,8 +116,11 @@ while :; do
               k=default; [[ "$line" == *-fallback.efi* ]] && k=fallback
               pend_t[$ip]=$(date +%s); pend_kind[$ip]=$k; unset "ran[$ip]"
             fi ;;
-          *"/sources/boot.wim to "*)
-            say "$ip: WinPE downloaded; it installs from the share next" ;;
+          *"/sources/"*".wim to "*)
+            # Each menu entry has its own WinPE (images.list: file and name, from the stage).
+            w=${line%% to *}; w=${w##*/}
+            n=$(awk -v w="$w" '$1 == w { $1 = ""; sub(/^ /, ""); print; exit }' "$IMAGES_LIST" 2>/dev/null)
+            say "$ip: WinPE downloaded${n:+ for $n}; it installs from the share next" ;;
           *"/bcd to "*)
             bcd_seen "$ip" ;;
         esac ;;

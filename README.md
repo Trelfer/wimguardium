@@ -23,7 +23,7 @@ This is the network boot Microsoft documents in [Configure a PXE server to load 
 
 - **First-party Secure Boot.** Devices boot only Microsoft-signed files: no shim and no key enrollment. Both the 2023- and the 2011-signed boot managers are served, and a device that refuses one gets the other automatically. See [Boot managers](docs/boot-managers.md).
 - **Always current.** The container downloads the current Windows 11 release from Microsoft, with every edition of the consumer or the business (Enterprise) media, so your answer file picks the edition. Windows, the Intel drivers, the answer file and the enrollment token are checked at each start (or daily) and renewed when there's something newer, or kept as they are with `AUTO_UPDATE=false`. See [Windows 11](docs/windows-media.md) and [Updates](#updates).
-- **Bring your own files.** Use any `autounattend.xml`, serve your own Windows ISO, or serve a WinPE that runs its own deployment. See [The install](docs/answer-file.md) and [Your own ISO](docs/own-iso.md).
+- **Bring your own files.** Use any `autounattend.xml`, and add any number of Windows ISOs (Tiny11, AtlasOS, your own) or WinPEs that run their own deployment (OSDCloud): each is an entry in the boot menu next to the downloaded Windows. See [The install](docs/answer-file.md) and [Your ISOs](docs/own-iso.md).
 - **Storage drivers for WinPE.** The current Intel RST/VMD drivers come straight from Intel, so WinPE sees NVMe disks on modern Intel machines. Add your own WinPE drivers (e.g. for a dock's network adapter) and files for the new Windows. See [Drivers for WinPE and custom files](docs/drivers.md).
 - **Provisioning packages.** Drop in your own packages, such as an RMM's onboarding package, or let the container keep a bulk-enrollment package that joins each device to Entra ID and Intune, renewed automatically. Each is applied once the baseline is in place, then deleted from the device. See [Provisioning packages](docs/provisioning.md) and [Entra enrollment package](docs/enrollment-package.md).
 - **A baseline at first logon, then a hand-off.** The manufacturer's driver pack, runtimes and your own baseline software, including Microsoft 365 Apps, are installed during the build for all users. Then the device updates itself at the sign-in screen, restarting as needed, until Windows, drivers and firmware are current. From there, your management tools take over. See [Software at first logon](docs/software.md) and [Best practices](#best-practices).
@@ -73,9 +73,11 @@ Everything is set with environment variables (`-e NAME=value`); there is no web 
 | `FALLBACK_BOOT_MACS` | *(empty)* | MAC addresses (comma or space separated) of devices that get the other boot manager | [Boot managers](docs/boot-managers.md) |
 | `AUTO_FALLBACK` | `false` | `true`: a device whose Secure Boot refuses the boot manager gets the other one from its next network boot | [Boot managers](docs/boot-managers.md) |
 | `FALLBACK_EXPIRY_DAYS` | `30` | Devices added automatically leave the fallback list after this many days | [Boot managers](docs/boot-managers.md) |
+| `DOWNLOAD_WINDOWS` | `true` | `true`: download the current Windows 11 from Microsoft and offer it in the boot menu. `false`: offer only your ISOs | [Your ISOs](docs/own-iso.md#the-boot-menu) |
+| `PREFERRED_ISO` | `default` | With several images in the menu: the highlighted entry, and the one `AUTO_INSTALL=true` installs. `default`: the downloaded Windows; otherwise an ISO's file name without `.iso` (e.g. `tiny11`) | [Your ISOs](docs/own-iso.md#the-boot-menu) |
 | `WINDOWS_MEDIA` | `consumer` | `consumer` (Home, Pro, Education and variants) or `enterprise` (Enterprise, Pro, Education and variants): which Microsoft media to download | [Windows 11](docs/windows-media.md) |
 | `WINDOWS_LANG` | `en-us` | Media language | [Windows 11](docs/windows-media.md) |
-| `PREFER_ISO_ANSWER_FILE` | `true` | Only for [your own ISO](docs/own-iso.md) when it carries an answer file of its own. `true`: install with it, as its project intends. `false`: use yours. A project's unchanged stock file that only answers Windows Setup's questions (Tiny11's) is recognised, and yours is used over it either way | [The ISO's own answer file](docs/own-iso.md#the-isos-own-answer-file) |
+| `PREFER_ISO_ANSWER_FILE` | `true` | Only for [an ISO of yours](docs/own-iso.md) that carries an answer file of its own. `true`: install with it, as its project intends. `false`: use yours. A project's unchanged stock file that only answers Windows Setup's questions (Tiny11's) is recognised, and yours is used over it either way | [The ISO's own answer file](docs/own-iso.md#the-isos-own-answer-file) |
 | `PROVISIONING_PACKAGE` | `false` | `true`: keep a current bulk-enrollment package (`entra-enrollment.ppkg`) in the provisioning folder that joins each device to Entra ID and Intune. One organization only | [Entra enrollment package](docs/enrollment-package.md) |
 | `DRIVER_TOOLS` | `false` | `true`: install the hardware makers' lightweight, independent driver tools for the hardware found — OEM driver packs, the Dell/HP/Lenovo business update CLIs, a lean board/vendor tool where none applies, and the Intel/NVIDIA/AMD chip tools. `false`: none; drivers come from Windows Update, which always runs | [Software: drivers](docs/software.md#drivers) |
 | `CONSUMER_APPS` | `false` | `true`: also install the PC maker's **companion app** for the brand (Dell SupportAssist, Lenovo Vantage, HP Support Assistant, ASUS Armoury Crate, MSI Center, the NVIDIA App…), for the user to run. Separate from, and composable with, the driver tools; where a companion app covers the same job as a driver tool, the driver tool is skipped in its favour | [Software: drivers](docs/software.md#drivers) |
@@ -97,7 +99,7 @@ Everything is set with environment variables (`-e NAME=value`); there is no web 
 | `/config/boot-direct` | Devices given the boot manager without the WDS start, after it stalled on them. See [Faster WinPE download](docs/boot-managers.md#faster-winpe-download) |
 | `/config/windows` | The Windows files the container downloads (`boot.wim`, `install.wim`, boot files) |
 | `/config/serve` | What is served (rebuilt as needed): `tftp/`, the `share/`, and the service settings |
-| `/iso` | Optional, read-only is fine: your own ISO, served instead. See [your own ISO](docs/own-iso.md) |
+| `/iso` | Optional, read-only is fine: your ISOs, each an entry in the boot menu. See [your ISOs](docs/own-iso.md) |
 
 ### Ports
 
@@ -109,7 +111,7 @@ The running container checks at start, or daily with `AUTO_UPDATE_SCHEDULE`, and
 
 | Feature | In use while | Kept up to date from |
 |---|---|---|
-| Windows | No ISO of yours in `/iso` | Microsoft's Windows Update catalog |
+| Windows | `DOWNLOAD_WINDOWS=true` (the default) | Microsoft's Windows Update catalog |
 | Intel drivers | Always | Intel's downloads |
 | Schneegans answer file | One is in `/config/autoinstall` | The Schneegans generator, from your selections |
 | Winhance | A `.winhance` file is in `/config/autoinstall` | Winhance's releases and the .NET SDK |
@@ -137,7 +139,8 @@ Each published image is also tagged with its date and commit, for example `ghcr.
 
 1. **An isolated build network.** A dedicated VLAN or switch port that only machines meant to be rebuilt can reach. Nothing else on it may network-boot: not users' PCs, not servers, not a device that falls back to network boot when its disk fails.
 2. **A tested deployment.** You've built devices end to end with `AUTO_INSTALL=false` and checked the result: the right disk is chosen, the answer file, drivers, software and enrollment work.
-3. **Network boot isn't first in the build machines' boot order.** Devices boot from the network once, from the firmware's one-time boot menu, so a rebuilt device restarts into Windows and not into another install.
+3. **The right image.** With several images in the menu, `AUTO_INSTALL=true` installs `PREFERRED_ISO` (default: the downloaded Windows) on every device. Set it deliberately.
+4. **Network boot isn't first in the build machines' boot order.** Devices boot from the network once, from the firmware's one-time boot menu, so a rebuilt device restarts into Windows and not into another install.
 
 ## Security
 
