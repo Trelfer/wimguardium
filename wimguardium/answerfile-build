@@ -65,7 +65,17 @@ fi
 mkdir -p "$(dirname "$out")" || exit 1
 tmp="$out.tmp"; stats=$(mktemp) || exit 1
 src="$f"
-trap 'rm -f "$stats" "$tmp" "$out.blk"' EXIT
+trap 'rm -f "$stats" "$tmp" "$out.blk" "$out.fmt"' EXIT
+# The edits below work line by line: each settings, component and command element opens on a
+# line of its own, and so does a FirstLogonCommands block's content. A file written otherwise
+# (Atlas Manager writes its answer file on one line) is indented first: formatting adds
+# whitespace between elements only, so nothing Windows reads changes.
+if awk '{ if (gsub(/<(settings|component|FirstLogonCommands|SynchronousCommand|RunSynchronousCommand)[ >]/, "&") > 1) bad = 1
+          if (/<FirstLogonCommands[^>]*>.*</) bad = 1 }
+        END { exit !bad }' "$f"; then
+  xmlstarlet fo -s 2 "$f" > "$out.fmt" 2>/dev/null || { warn "could not read $(basename "$f") as XML; serving it unchanged"; exit 1; }
+  f="$out.fmt" src="$out.fmt"
+fi
 # No FirstLogon commands: add an empty block, where Windows reads it (the oobeSystem pass,
 # Shell-Setup component), creating the component or the pass if the file has none. The main
 # pass below then fills it. (wcm is declared on the block itself: its commands use wcm:action.)
@@ -94,11 +104,13 @@ fi
 FLC="$flc" DRV="$drv" \
 WP="$wp" MARK="$PE_REBOOT" WP1="$WPBT_PRINT" WP2="$WPBT_REG" awk '
   BEGIN { flc = ENVIRON["FLC"] + 0; drv = ENVIRON["DRV"]
-          wp = ENVIRON["WP"] + 0; mark = ENVIRON["MARK"]; wp1 = ENVIRON["WP1"]; wp2 = ENVIRON["WP2"] }
+          wp = ENVIRON["WP"] + 0; mark = ENVIRON["MARK"]; wp1 = ENVIRON["WP1"]; wp2 = ENVIRON["WP2"]
+          wcm = "xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\"" }
   function order_of(s) { return match(s, /<Order>[0-9]+<\/Order>/) ? substr(s, RSTART + 7, RLENGTH - 15) + 0 : 0 }
   function set_order(s, k) { if (match(s, /<Order>[0-9]+<\/Order>/)) s = substr(s, 1, RSTART - 1) "<Order>" k "</Order>" substr(s, RSTART + RLENGTH); return s }
+  # Each inserted command declares wcm itself: not every file declares it on the root.
   function wp_block(ind, k, path) {
-    print ind "<RunSynchronousCommand wcm:action=\"add\">"
+    print ind "<RunSynchronousCommand " wcm " wcm:action=\"add\">"
     print ind "\t<Order>" k "</Order>"
     print ind "\t<Path>" path "</Path>"
     print ind "</RunSynchronousCommand>"
@@ -132,7 +144,7 @@ WP="$wp" MARK="$PE_REBOOT" WP1="$WPBT_PRINT" WP2="$WPBT_REG" awk '
     fc++; inblk = 1
     if (arch == "" || seen[arch]++) odd++
     match($0, /^[ \t]*/); ind = substr($0, 1, RLENGTH)
-    print ind "\t<SynchronousCommand wcm:action=\"add\">"
+    print ind "\t<SynchronousCommand " wcm " wcm:action=\"add\">"
     print ind "\t\t<Order>1</Order>"
     print ind "\t\t" drv
     print ind "\t</SynchronousCommand>"
@@ -143,6 +155,7 @@ if { [ "$flc" = 1 ] && { [ "${fc:-0}" -lt 1 ] || [ "${odd:-1}" != 0 ]; }; } || {
   warn "$(basename "$f") has an unexpected layout (FirstLogonCommands blocks: ${fc:-?}, outside an oobeSystem Shell-Setup component or two for one architecture: ${odd:-?}; pe.cmd reboot commands: ${wc:-?}); serving it unchanged"
   exit 1
 fi
+xmlstarlet val -q -w "$tmp" 2>/dev/null || { warn "editing $(basename "$f") gave a file that isn't well-formed XML; serving it unchanged"; exit 1; }
 [ "$wp" = 1 ] && applied+=" wpbt"
 [ "$flc" = 1 ] && applied+=" first-logon"
 # Rewrite only on a real change, so an unchanged copy keeps its timestamp (no PXE restart).

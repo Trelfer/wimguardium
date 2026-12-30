@@ -98,6 +98,17 @@ for a in amd64 x86 arm64; do
   [ "$got" = "1|$cmd;2|cmd.exe /c echo $a" ] || fail "arches: $a got $got"
 done
 
+# A file on one line (Atlas Manager writes its answer file so) that declares wcm only on its
+# own commands: the copy is indented, our command goes first and declares wcm itself, and the
+# file's settings are kept.
+printf '%s' '<?xml version="1.0" encoding="utf-8"?><unattend xmlns="urn:schemas-microsoft-com:unattend"><settings pass="specialize"><component name="Microsoft-Windows-Deployment" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS"><RunSynchronous><RunSynchronousCommand xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" wcm:action="add"><Order>1</Order><Path>powershell.exe -File "%WINDIR%\AtlasISO\Setup.ps1"</Path></RunSynchronousCommand></RunSynchronous></component></settings><settings pass="oobeSystem"><component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS"><UserAccounts><LocalAccounts><LocalAccount xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" wcm:action="add"><Name>AtlasTest</Name><Group>Administrators</Group></LocalAccount></LocalAccounts></UserAccounts><FirstLogonCommands><SynchronousCommand xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" wcm:action="add"><Order>1</Order><CommandLine>powershell.exe -File "%WINDIR%\AtlasISO\Setup.ps1" -FirstLogon</CommandLine></SynchronousCommand></FirstLogonCommands></component></settings></unattend>' > "$w/oneline.xml"
+r=$("$ab" --first-logon "$cmd" "$w/oneline.xml" "$w/out/oneline.xml") || fail "oneline: exit $?"
+[ "$r" = "changed first-logon" ] || fail "oneline: status $r"
+xmlstarlet val -q -w "$w/out/oneline.xml" || fail "oneline: output is not well-formed XML"
+mapfile -t f < <(fl "$w/out/oneline.xml")
+[ "${#f[@]}" = 2 ] && [ "${f[0]}" = "1|$cmd" ] && [ "${f[1]}" = '2|powershell.exe -File "%WINDIR%\AtlasISO\Setup.ps1" -FirstLogon' ] || fail "oneline: FirstLogon commands: ${f[*]}"
+[ "$(xmlstarlet sel -T $N -t -v '//u:LocalAccount/u:Name' -o '|' -v '//u:RunSynchronousCommand/u:Path' "$w/out/oneline.xml")" = 'AtlasTest|powershell.exe -File "%WINDIR%\AtlasISO\Setup.ps1"' ] || fail "oneline: own settings changed"
+
 # Nothing to do -> 3; no place for the block (empty root) or two FirstLogonCommands blocks for
 # one architecture -> 1 and no copy.
 printf '<unattend/>\n' > "$w/plain.xml"
