@@ -11,9 +11,9 @@
 #
 # Environment (see the README for each):
 #   SERVER_IP             ""        -> the container's own address (set to pick one)
-#   AUTO_INSTALL          menu      -> menu: the device shows "Install Windows" and waits
-#                                      for Enter. auto: it installs straight away (wipes
-#                                      the disk; use on a build-only network)
+#   AUTO_INSTALL          false     -> false (recommended): the device shows "Install Windows"
+#                                      and waits for Enter. true: it installs straight away
+#                                      (wipes the disk; isolated build network only)
 #   BOOT_MANAGER          2023      -> 2023: the boot manager signed for Microsoft's 2023
 #                                      Secure Boot certificates; 2011: the older one
 #   FALLBACK_BOOT_MACS    ""        -> devices (MAC addresses) that get the other one

@@ -23,7 +23,7 @@
 #
 # Nothing in the media is changed: files are copied (or linked) out of it, and WinPE is a copy.
 #
-# Environment: SERVER_IP (else the container's address), AUTO_INSTALL (menu|auto),
+# Environment: SERVER_IP (else the container's address), AUTO_INSTALL (true|false),
 # BOOT_MANAGER (2023|2011), FALLBACK_BOOT_MACS and the software stage settings (read through wimguardium-software-args).
 #
 # Exit: 0 served content is current; 3 nothing to serve yet (no Windows files); 1 error (the
@@ -222,7 +222,7 @@ put "$BASE/iso/boot/boot.sdi" "$TFTP/boot/boot.sdi"
 for f in "$BASE/iso/efi/microsoft/boot/fonts"/*; do [ -f "$f" ] && put "$f" "$TFTP/efi/microsoft/boot/fonts/$(basename "$f")"; done
 
 # ---------------------------------------------------------------- boot configuration (BCD)
-mode=$(setting_choice AUTO_INSTALL menu menu auto)
+setting_bool AUTO_INSTALL false && mode=auto || mode=menu   # AUTO_INSTALL=true: install without asking
 utf16hex(){ printf '%s' "$1" | iconv -t UTF-16LE | od -An -v -tx1 | tr -s ' \n' ',' | sed 's/^,//; s/,$//'; }
 bcd=$(mktemp); cp "$BASE/iso/efi/microsoft/boot/bcd" "$bcd"
 def=$(hivexget "$bcd" "\\Objects\\$BOOTMGR_GUID\\Elements\\23000003" Element 2>/dev/null | tr -d '\0')
@@ -514,5 +514,5 @@ echo "$SERVER_IP $TFTP" > "$SERVE/proxydhcp.args"
   echo "  veto files = /sources.new/sources.old/"
 } | write_atomic "$SERVE/smb.conf"
 echo "$want $([ -n "$other" ] && echo "$other")" > "$SERVE/.eras"
-log "serving $src_label$([ -n "$own_pe" ] && echo " (its own $own_pe deployment)") on $SERVER_IP: $mode mode, $want boot manager$([ -n "$other" ] && echo " ($other for the fallback list)")"
+log "serving $src_label$([ -n "$own_pe" ] && echo " (its own $own_pe deployment)") on $SERVER_IP: $([ "$mode" = auto ] && echo "installs without asking (AUTO_INSTALL=true)" || echo "menu, waits for Enter"), $want boot manager$([ -n "$other" ] && echo " ($other for the fallback list)")"
 exit 0

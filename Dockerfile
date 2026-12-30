@@ -43,7 +43,7 @@ RUN chmod 0755 /usr/local/bin/wimguardium-entrypoint /usr/local/bin/wimguardium-
       /usr/local/bin/answerfile-build /usr/local/bin/winhance-build /usr/local/bin/dotnet-sdk /usr/local/bin/iso-import /usr/local/bin/wimguardium-software-args /usr/local/bin/office-config-check
 
 ENV SERVER_IP="" \
-    AUTO_INSTALL=menu \
+    AUTO_INSTALL=false \
     BOOT_MANAGER=2023 \
     FALLBACK_BOOT_MACS="" \
     AUTO_FALLBACK=false \
