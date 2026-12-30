@@ -40,6 +40,7 @@ TFTP="$SERVE/tftp"; SHARE="$SERVE/share"; BASE="$SERVE/base"; WORK="$SERVE/work"
 INTEL_DRIVERS="$CONFIG/injection/intel"       # the Intel RST/VMD drivers (winject-build)
 CUSTOM="$CONFIG/injection/custom"            # your WinPE drivers ($WinPEDriver$) and custom files
 ANSWER_DIR="$CONFIG/autoinstall"
+SCHNEEGANS_DIR="$CONFIG/schneegans"          # your Schneegans answer file, as its generator rebuilt it
 STAGE_SRC="$CONFIG/firstlogon"               # the first-logon stage, from the entrypoint
 FALLBACK_DIR="$CONFIG/boot-fallback"         # devices given the fallback boot manager
 SMB_PASS_FILE="$CONFIG/.smb-password"
@@ -259,13 +260,16 @@ hivexregedit --merge "$bcd" "$WORK/bcd.reg" >/dev/null 2>&1 || { rm -f "$bcd"; d
 put "$bcd" "$TFTP/boot/bcd"; rm -f "$bcd"
 
 # ---------------------------------------------------------------- answer file
-answer=""
-if [ -f "$ANSWER_DIR/autounattend.xml" ]; then answer="$ANSWER_DIR/autounattend.xml"
-else
-  mapfile -t xmls < <(find "$ANSWER_DIR" -maxdepth 1 -type f -iname '*.xml' 2>/dev/null | sort)
-  [ ${#xmls[@]} -eq 1 ] && answer="${xmls[0]}"
-  [ ${#xmls[@]} -gt 1 ] && log "several answer files and none named autounattend.xml; serving Windows Setup without one"
+rc=0; answer=$(answer_pick "$ANSWER_DIR") || rc=$?
+[ $rc -eq 2 ] && log "several answer files and none named autounattend.xml; serving Windows Setup without one"
+# A Schneegans answer file is served as the generator last rebuilt it from its first-comment
+# link (the entrypoint's refresh_schneegans), while that rebuild is of the same link.
+if [ -n "$answer" ] && [ -f "$SCHNEEGANS_DIR/autounattend.xml" ] && link=$(schneegans_link "$answer") \
+   && [ "$(printf '%s' "$link" | sha256sum | cut -d' ' -f1)" = "$(cat "$SCHNEEGANS_DIR/link.sha256" 2>/dev/null)" ]; then
+  log "answer file: $(basename "$answer"), as the Schneegans generator rebuilt it from your selections"
+  answer="$SCHNEEGANS_DIR/autounattend.xml"
 fi
+unset link
 # A modified Windows ISO's own answer file (Tiny11, AtlasOS, ...) is how its project installs
 # it, so it's used over yours unless PREFER_ISO_ANSWER_FILE=false (and when you have none).
 # A project's unchanged stock file (iso-import's list, by SHA-256: Tiny11's, whose changes are

@@ -22,7 +22,7 @@ This is the network boot Microsoft documents in [Configure a PXE server to load 
 ## Features
 
 - **First-party Secure Boot.** Devices boot only Microsoft-signed files: no shim and no key enrollment. Both the 2023- and the 2011-signed boot managers are served, and a device that refuses one gets the other automatically. See [Boot managers](docs/boot-managers.md).
-- **Always current.** The container downloads the current Windows 11 release from Microsoft, with every edition of the consumer or the business (Enterprise) media, so your answer file picks the edition. Windows, the Intel drivers, the answer file and the enrollment token are checked at each start (or daily) and renewed when there's something newer. See [Windows 11](docs/windows-media.md) and [Updates](#updates).
+- **Always current.** The container downloads the current Windows 11 release from Microsoft, with every edition of the consumer or the business (Enterprise) media, so your answer file picks the edition. Windows, the Intel drivers, the answer file and the enrollment token are checked at each start (or daily) and renewed when there's something newer, or kept as they are with `AUTO_UPDATE=false`. See [Windows 11](docs/windows-media.md) and [Updates](#updates).
 - **Bring your own files.** Use any `autounattend.xml`, serve your own Windows ISO, or serve a WinPE that runs its own deployment. See [The install](docs/answer-file.md) and [Your own ISO](docs/own-iso.md).
 - **Storage drivers for WinPE.** The current Intel RST/VMD drivers come straight from Intel, so WinPE sees NVMe disks on modern Intel machines. Add your own WinPE drivers (e.g. for a dock's network adapter) and files for the new Windows. See [Drivers for WinPE and custom files](docs/drivers.md).
 - **Provisioning packages.** Drop in your own packages, such as an RMM's onboarding package, or let the container keep a bulk-enrollment package that joins each device to Entra ID and Intune, renewed automatically. Each is applied once the baseline is in place, then deleted from the device. See [Provisioning packages](docs/provisioning.md) and [Entra enrollment package](docs/enrollment-package.md).
@@ -31,7 +31,7 @@ This is the network boot Microsoft documents in [Configure a PXE server to load 
 
 ## Supported integrations
 
-- **[Schneegans unattend generator](https://schneegans.de/windows/unattend-generator/).** Paste the generator link instead of supplying a file: the container builds your answer file and keeps it in step with your settings. See [Answer file from a Schneegans generator link](docs/answer-file.md#answer-file-from-a-schneegans-generator-link).
+- **[Schneegans unattend generator](https://schneegans.de/windows/unattend-generator/).** Put the generator's `autounattend.xml` in the answer-file folder: at each update check the generator rebuilds it from your selections, so its fixes for new Windows releases come through without downloading it again. See [Schneegans answer files, kept current](docs/answer-file.md#schneegans-answer-files-kept-current).
 - **[Winhance](https://github.com/memstechtips/Winhance).** Put your Winhance configuration (`.winhance`) in the answer-file folder: the container makes the answer file from it with Winhance's own generator, built from its latest release, and keeps it current. See [Answer file from a Winhance configuration](docs/answer-file.md#answer-file-from-a-winhance-configuration).
 - **[OSDCloud](https://github.com/OSDeploy/OSD).** Network-boot an OSDCloud ISO with Secure Boot on, and it deploys as it would from a USB stick. See [Example: OSDCloud](docs/own-iso.md#example-osdcloud).
 - **[ImmyBot](https://www.immy.bot).** Put its provisioning package in the provisioning folder and each device hands itself to ImmyBot after the build: the recommended route for multi-tenant. See [ImmyBot](docs/immybot.md).
@@ -66,6 +66,7 @@ Everything is set with environment variables (`-e NAME=value`); there is no web 
 | `PGID` | `100` | Group ID for the same files | |
 | `SERVER_IP` | *(empty)* | The address the container serves from. Empty: its own address. Set it only if the container has several | |
 | `AUTO_INSTALL` | `menu` | `menu`: the device shows one entry, *Install Windows (erases this computer's disk)*, and waits for Enter (**Esc** goes back to the firmware's boot menu). `auto`: the install starts at once. ⚠️ `auto` wipes the disk of **any** device that network-boots on that network: use it only on an isolated build network or VLAN | |
+| `AUTO_UPDATE` | `true` | `true`: at each check, bring everything in use up to date (Windows, the Intel drivers, your Schneegans answer file, your Winhance generator). `false`: keep what is there, and build only what is missing or made from your files that changed | [Updates](#updates) |
 | `AUTO_UPDATE_SCHEDULE` | *(empty)* | Empty: check for updates at each container start. `HHMM` (e.g. `0030`): also daily at that local time, for containers that stay up for weeks | [Updates](#updates) |
 | `PXE_LOG` | `summary` | `summary`: one line per step of each network boot. `full`: also every proxy DHCP answer and TFTP transfer | [Troubleshooting](#troubleshooting) |
 | `BOOT_MANAGER` | `2023` | Which signed boot manager devices get: `2023` (recommended) or `2011` | [Boot managers](docs/boot-managers.md) |
@@ -74,7 +75,6 @@ Everything is set with environment variables (`-e NAME=value`); there is no web 
 | `FALLBACK_EXPIRY_DAYS` | `30` | Devices added automatically leave the fallback list after this many days | [Boot managers](docs/boot-managers.md) |
 | `WINDOWS_MEDIA` | `consumer` | `consumer` (Home, Pro, Education and variants) or `enterprise` (Enterprise, Pro, Education and variants): which Microsoft media to download | [Windows 11](docs/windows-media.md) |
 | `WINDOWS_LANG` | `en-us` | Media language | [Windows 11](docs/windows-media.md) |
-| `AUTOUNATTEND_URL` | *(empty)* | A Schneegans generator link: the container generates the answer file from it and keeps it current. It holds your local admin password, so mask it | [Answer file](docs/answer-file.md#answer-file-from-a-schneegans-generator-link) |
 | `PREFER_ISO_ANSWER_FILE` | `true` | Only for [your own ISO](docs/own-iso.md) when it carries an answer file of its own. `true`: install with it, as its project intends. `false`: use yours. A project's unchanged stock file that only answers Windows Setup's questions (Tiny11's) is recognised, and yours is used over it either way | [The ISO's own answer file](docs/own-iso.md#the-isos-own-answer-file) |
 | `PROVISIONING_PACKAGE` | `false` | `true`: keep a current bulk-enrollment package (`entra-enrollment.ppkg`) in the provisioning folder that joins each device to Entra ID and Intune. One organization only | [Entra enrollment package](docs/enrollment-package.md) |
 | `DRIVER_TOOLS` | `false` | `true`: install the hardware makers' lightweight, independent driver tools for the hardware found — OEM driver packs, the Dell/HP/Lenovo business update CLIs, a lean board/vendor tool where none applies, and the Intel/NVIDIA/AMD chip tools. `false`: none; drivers come from Windows Update, which always runs | [Software: drivers](docs/software.md#drivers) |
@@ -87,6 +87,7 @@ Everything is set with environment variables (`-e NAME=value`); there is no web 
 |---|---|
 | `/config` | Everything the container keeps; allow about 25 GB. On start its files are given to `PUID:PGID` |
 | `/config/autoinstall` | Your answer file (`autounattend.xml`), or your Winhance configuration (`.winhance`). See [the answer file](docs/answer-file.md) |
+| `/config/schneegans` | The Schneegans generator's current rebuild of your answer file, served in its place (secret). See [Schneegans answer files](docs/answer-file.md#schneegans-answer-files-kept-current) |
 | `/config/software` | Your software: `software.txt` and installer files for the first-logon stage. See [your software](docs/software.md#your-software) |
 | `/config/provisioning` | Provisioning packages applied at the end of the build: yours, plus `entra-enrollment.ppkg` when `PROVISIONING_PACKAGE=true`. See [provisioning packages](docs/provisioning.md) |
 | `/config/iso-images` | Your ISOs, imported: what is served from each, with a fast install image, and the record `imports.json`. See [how an ISO is imported](docs/own-iso.md#how-an-iso-is-imported) |
@@ -104,7 +105,17 @@ On the container's own IP: 67, 4011 and 69/udp (proxy DHCP, TFTP) and 445/tcp (S
 
 ### Updates
 
-Windows, the Intel drivers, the answer file and the enrollment token are checked by the running container, at start or daily with `AUTO_UPDATE_SCHEDULE`, and replaced only when something newer exists. Your next builds get it as soon as it's fetched. The container's own tools (Samba, dnsmasq and the other Ubuntu packages) are part of the image. It is rebuilt weekly on the newest Ubuntu LTS with their latest security fixes, and published to `ghcr.io` only after its tests pass: the proxy DHCP answers, the TFTP downloads and the log's account of a network boot.
+The running container checks at start, or daily with `AUTO_UPDATE_SCHEDULE`, and replaces something only when a newer one exists. Your next builds get it as soon as it's fetched. A check covers each feature you use:
+
+| Feature | In use while | Kept up to date from |
+|---|---|---|
+| Windows | No ISO of yours in `/iso` | Microsoft's Windows Update catalog |
+| Intel drivers | Always | Intel's downloads |
+| Schneegans answer file | One is in `/config/autoinstall` | The Schneegans generator, from your selections |
+| Winhance | A `.winhance` file is in `/config/autoinstall` | Winhance's releases and the .NET SDK |
+| ISO imports | ISOs in `/iso` | Your ISOs; the list of Tiny11's stock answer files |
+
+Each check ends with one log line saying, for each feature, whether it was current, changed, built or failed. `AUTO_UPDATE=false` turns updates off for all of them at once: what is there is kept (the log says `kept`), and only what is missing, or made from files of yours that changed, is built. A new ISO, a changed Winhance configuration or a new answer file is still used. The enrollment package's token is renewed either way, so enrollment keeps working. The container's own tools (Samba, dnsmasq and the other Ubuntu packages) are part of the image. It is rebuilt weekly on the newest Ubuntu LTS with their latest security fixes, and published to `ghcr.io` only after its tests pass: the proxy DHCP answers, the TFTP downloads and the log's account of a network boot.
 
 Each published image is also tagged with its date and commit, for example `ghcr.io/trelfer/wimguardium:2026.12.18-436ce84` ([all tags](https://github.com/Trelfer/wimguardium/pkgs/container/wimguardium)). If a new image misbehaves, run the previous tag in place of `latest` until a fixed one is out, and [open an issue](https://github.com/Trelfer/wimguardium/issues) naming both tags.
 

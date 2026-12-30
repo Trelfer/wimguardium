@@ -3,7 +3,10 @@
 # source (Winhance's). It is the newest release of .NET 11, Microsoft's
 # build, checked against the SHA-512 in Microsoft's release metadata.
 #
-#   dotnet-sdk --dir DIR    -> prints the path of its dotnet
+#   dotnet-sdk --dir DIR [--keep]   -> prints the path of its dotnet
+#
+# --keep (the container passes it when AUTO_UPDATE=false): use the SDK in DIR without looking
+# for a newer one; install one only when there is none.
 #
 # Each run (at the update checks) looks up the newest .NET 11 SDK and installs it into
 # DIR/<version>/ when it is newer than the one there, then removes the older one. Programs built
@@ -17,10 +20,11 @@ LOG_TAG=dotnet
 for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
   [ -f "$WG_LIB" ] && break; done; . "$WG_LIB"
 
-DIR=""
+DIR=""; KEEP=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR="${2%/}"; shift 2;;
+    --keep) KEEP=1; shift;;
     *) die "unknown arg: $1";;
   esac
 done
@@ -37,6 +41,7 @@ installed(){ find "$DIR" -mindepth 2 -maxdepth 2 -name dotnet -type f -printf '%
 use(){ printf '%s\n' "$DIR/$1/dotnet"; exit 0; }
 
 have=$(installed)
+[ "$KEEP" = 1 ] && [ -n "$have" ] && use "$have"
 v=""; rel=""
 if fetch "$INDEX" "$work/index.json"; then
   read -r v rel < <(jq -r --arg c "$CHANNEL" '."releases-index"[] | select(."channel-version" == $c) | "\(."latest-sdk") \(."releases.json")"' "$work/index.json") || true

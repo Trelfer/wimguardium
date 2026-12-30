@@ -22,6 +22,8 @@
 #                       920456 -> Core Ultra Series 3            (iaStorVD21, VMD)
 #   --exe-name NAME   installer filename inside the Intel bucket (default SetupRST.exe)
 #   --force           rebuild even if nothing changed
+#   --keep            keep the drivers there are (no lookup at Intel); pull only when there are
+#                     none yet. The container passes it when AUTO_UPDATE=false
 #   --dry-run         resolve the current Intel driver(s) and decide only; build nothing
 #
 # Deps: curl, 7z (p7zip-full), sha256sum.
@@ -33,7 +35,7 @@ for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/li
 
 # ----------------------------------------------------------------- args
 OUT=""; WORK=""; PAGES="19755,19512,849936,920456"; EXE_NAME="SetupRST.exe"
-FORCE=0; DRYRUN=0
+FORCE=0; KEEP=0; DRYRUN=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --out)      OUT="$2"; shift 2;;
@@ -41,6 +43,7 @@ while [ $# -gt 0 ]; do
     --pages)    PAGES="$2"; shift 2;;
     --exe-name) EXE_NAME="$2"; shift 2;;
     --force)    FORCE=1; shift;;
+    --keep)     KEEP=1; shift;;
     --dry-run)  DRYRUN=1; shift;;
     *) die "unknown arg: $1";;
   esac
@@ -125,6 +128,7 @@ pull_and_extract(){
 }
 
 # ----------------------------------------------------------------- main
+if [ "$KEEP" = 1 ] && [ "$FORCE" = 0 ] && [ -f "$STATE" ]; then log "keeping the current Intel drivers: updates are off"; exit 0; fi
 plan_drivers
 [ "${#PLAN[@]}" -gt 0 ] || die "no Intel drivers could be resolved"
 # A transient Intel CDN hiccup must not replace a complete set with one missing a

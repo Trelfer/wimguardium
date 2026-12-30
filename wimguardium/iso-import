@@ -3,7 +3,10 @@
 # out once, laid out like the built Windows files, with its install image in the format that
 # installs fastest. The ISOs themselves are never changed; they stay the source of each import.
 #
-#   iso-import --iso-dir DIR --out DIR
+#   iso-import --iso-dir DIR --out DIR [--keep]
+#
+# --keep (the container passes it when AUTO_UPDATE=false): your ISOs are imported as usual (they
+# are yours), but the list of stock answer files is only fetched when there is none yet.
 #
 # Each ISO is known by its SHA-256 (worked out again only when its name, size or time changes),
 # and imported into <out>/<first 16 hex digits of it>/, in lower case:
@@ -33,11 +36,12 @@ LOG_TAG=iso-import
 for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
   [ -f "$WG_LIB" ] && break; done; . "$WG_LIB"
 
-ISO_DIR=""; OUT=""
+ISO_DIR=""; OUT=""; KEEP=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --iso-dir) ISO_DIR="${2%/}"; shift 2;;
     --out)     OUT="${2%/}"; shift 2;;
+    --keep)    KEEP=1; shift;;
     *) die "unknown arg: $1";;
   esac
 done
@@ -155,7 +159,7 @@ with_answer=0
 for d in $(jq -r '.isos[] | select(.status == "imported") | .id' "$RECORD"); do
   [ -f "$OUT/$d/autounattend.xml" ] && with_answer=1
 done
-if [ "$with_answer" = 1 ]; then stock_list; else rm -f "$STOCK"; fi
+if [ "$with_answer" = 1 ]; then { [ "$KEEP" = 1 ] && [ -s "$STOCK" ]; } || stock_list; else rm -f "$STOCK"; fi
 
 # Imports no current ISO uses (removed or changed ISOs) go.
 keep=$(jq -r '.isos[] | select(.status == "imported") | .id' "$RECORD")

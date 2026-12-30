@@ -47,6 +47,25 @@ same(){ cmp -s "$1" "$2" 2>/dev/null; }
 # answer_sha FILE: an answer file's SHA-256 with CRs and a byte-order mark removed (a Windows
 # checkout or editor may change them), to recognise a project's stock answer file.
 answer_sha(){ sed '1s/^\xEF\xBB\xBF//' "$1" | tr -d '\r' | sha256sum | cut -d' ' -f1; }
+# answer_pick DIR -> the answer file in DIR: autounattend.xml, else the only .xml there.
+# Fails when there is none, and returns 2 when there are several and none is autounattend.xml.
+answer_pick(){
+  local xmls
+  [ -f "$1/autounattend.xml" ] && { printf '%s' "$1/autounattend.xml"; return 0; }
+  mapfile -t xmls < <(find "$1" -maxdepth 1 -type f -iname '*.xml' 2>/dev/null | sort)
+  [ ${#xmls[@]} -eq 1 ] && { printf '%s' "${xmls[0]}"; return 0; }
+  [ ${#xmls[@]} -gt 1 ] && return 2
+  return 1
+}
+# schneegans_link FILE -> the link the Schneegans generator writes as its answer file's first
+# comment (your selections, the same as its "Bookmark selection" link). Fails when the first
+# comment is anything else. The link holds the local admin password: never log it.
+schneegans_link(){
+  local c; c=$(xmlstarlet sel -T -t -v '(//comment())[1]' "$1" 2>/dev/null) || return 1
+  c="${c#"${c%%[![:space:]]*}"}"; c="${c%"${c##*[![:space:]]}"}"
+  [[ "$c" =~ ^https://(www\.)?schneegans\.de/windows/unattend-generator/[^?[:space:]]*\?[^[:space:]]+$ ]] || return 1
+  printf '%s' "$c"
+}
 # swap_dir NEW DEST -> the directory NEW replaces DEST in one step (the old one is removed).
 swap_dir(){
   rm -rf "$2.old"

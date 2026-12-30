@@ -18,6 +18,9 @@
 #   --ms-root PEM    Microsoft Root CA 2011 (pinned: verifies the catalog endpoint and the
 #                    catalog's signature)
 #   --force          rebuild even if the media folder is current
+#   --keep           keep the media folder while it holds the chosen media; build only when it
+#                    doesn't (no catalog lookup otherwise). The container passes it when
+#                    AUTO_UPDATE=false
 #   --keep-esd       keep the downloaded ESD in --work (default: delete after the build)
 #   --dry-run        resolve + decide only; download/build nothing
 #
@@ -27,7 +30,7 @@
 set -Eeuo pipefail
 
 # ----------------------------------------------------------------- args
-OUT=""; WORK=""; LANG_CODE="en-us"; FORCE=0; KEEP_ESD=0; DRYRUN=0; MSROOT=""; MEDIA="consumer"
+OUT=""; WORK=""; LANG_CODE="en-us"; FORCE=0; KEEP=0; KEEP_ESD=0; DRYRUN=0; MSROOT=""; MEDIA="consumer"
 while [ $# -gt 0 ]; do
   case "$1" in
     --out)      OUT="${2%/}"; shift 2;;
@@ -36,6 +39,7 @@ while [ $# -gt 0 ]; do
     --work)     WORK="$2"; shift 2;;
     --ms-root)  MSROOT="$2"; shift 2;;
     --force)    FORCE=1; shift;;
+    --keep)     KEEP=1; shift;;
     --keep-esd) KEEP_ESD=1; shift;;
     --dry-run)  DRYRUN=1; shift;;
     *) echo "unknown arg: $1" >&2; exit 2;;
@@ -152,6 +156,10 @@ build_media(){
 }
 
 # ----------------------------------------------------------------- main
+if [ "$KEEP" = 1 ] && [ "$FORCE" = 0 ] && [ -f "$OUT/.built" ]; then
+  read -r have_rel have_bu have_media < "$OUT/.built" || true
+  [ "${have_media:-}" = "$MEDIA" ] && { log "keeping Windows ${have_rel:-} (build ${have_bu:-unknown}, $MEDIA media): updates are off"; exit 0; }
+fi
 fetch_catalog
 mapfile -t ROWS < <(select_rows)
 [ "${#ROWS[@]}" -gt 0 ] || die "no $CHANNEL x64 $LANG_CODE ESD in the catalog"

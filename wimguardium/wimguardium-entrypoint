@@ -22,9 +22,11 @@
 #                                      boot (FALLBACK_EXPIRY_DAYS later it is tried again)
 #   FALLBACK_EXPIRY_DAYS  30        -> also how long a device whose WDS start stalled boots
 #                                      without it (see docs/boot-managers.md)
+#   AUTO_UPDATE           true      -> false: keep what is there; build only what is missing
+#                                      (see the update handler below)
 #   AUTO_UPDATE_SCHEDULE  ""        -> HHMM: also re-check everything daily at that time
 #   PUID, PGID            99, 100   -> the user and group that own /config
-#   AUTOUNATTEND_URL, PREFER_ISO_ANSWER_FILE, WINDOWS_MEDIA, WINDOWS_LANG, PROVISIONING_PACKAGE,
+#   PREFER_ISO_ANSWER_FILE, WINDOWS_MEDIA, WINDOWS_LANG, PROVISIONING_PACKAGE,
 #   DRIVER_TOOLS, CONSUMER_APPS, RUNTIMES  -> see the README
 #
 # Volumes: /config (settings, answer file, software, provisioning packages, Windows files,
@@ -44,6 +46,7 @@ PROVISIONING_DIR="$CONFIG/provisioning"  # provisioning packages: yours, and the
 ENROLL_PPKG="$PROVISIONING_DIR/entra-enrollment.ppkg"   # the one PROVISIONING_PACKAGE keeps current
 ENTRA_DIR="$CONFIG/entra"                # its sign-in and token state (secrets, mode 700)
 AUTOINSTALL_DIR="$CONFIG/autoinstall"    # your answer file (autounattend.xml, or a Winhance .winhance)
+SCHNEEGANS_DIR="$CONFIG/schneegans"      # your Schneegans answer file, as the generator rebuilds it
 WINHANCE_DIR="$CONFIG/winhance"          # Winhance's generator, built from its release (winhance-build)
 DOTNET_DIR="$CONFIG/dotnet"              # the .NET SDK the generators build with (dotnet-sdk)
 STAGE_SRC="$CONFIG/firstlogon"           # generated: the first-logon stage, as served in $OEM$
@@ -135,10 +138,10 @@ build_media_once() {
   if [ -n "$mine" ]; then log "serving your ISO ($mine); the Windows builder is idle"; return 0; fi
   media=$(setting_choice WINDOWS_MEDIA consumer consumer enterprise)
   [ "$media" = enterprise ] && media=business
-  args=( --out "$MEDIA_DIR" --work "$CONFIG/winmedia-work" --media "$media" )
+  args=( --out "$MEDIA_DIR" --work "$CONFIG/winmedia-work" --media "$media" "${UPDATE_KEEP[@]}" )
   [ -n "${WINDOWS_LANG:-}" ] && args+=( --lang "$WINDOWS_LANG" )
   run_step "Windows build" winmedia-build /usr/local/bin/winmedia-build "${args[@]}" \
-    || warn "Windows build failed; leaving the current Windows files in place"
+    || { warn "Windows build failed; leaving the current Windows files in place"; return 1; }
 }
 
 # Your ISOs, imported (iso-import): what is served from each is copied out once, with its
@@ -146,12 +149,13 @@ build_media_once() {
 # devices install from it quickly. Done before serving; an ISO is served from its import only.
 # A removed ISO's import goes; the record is /config/iso-images/imports.json.
 build_isos_once() {
-  run_step "ISO import" iso-import /usr/local/bin/iso-import --iso-dir "$ISO_DIR" --out "$ISO_IMAGES" \
-    || warn "an ISO could not be imported (see $ISO_IMAGES/imports.json); it is tried again at the next check"
+  run_step "ISO import" iso-import /usr/local/bin/iso-import --iso-dir "$ISO_DIR" --out "$ISO_IMAGES" "${UPDATE_KEEP[@]}" \
+    || { warn "an ISO could not be imported (see $ISO_IMAGES/imports.json); it is tried again at the next check"; return 1; }
 }
 
 # The enrollment package: kept current in the provisioning folder while PROVISIONING_PACKAGE
-# is on, and removed from it when it's off.
+# is on, and removed from it when it's off. Renewing its token keeps enrollment working rather
+# than updating anything, so it runs outside the update handler, whatever AUTO_UPDATE says.
 prov_on() { setting_bool PROVISIONING_PACKAGE false; }
 build_ppkg_once() {
   if ! prov_on; then
@@ -168,10 +172,10 @@ build_ppkg_once() {
   esac
 }
 
-# The Intel RST/VMD storage drivers for WinPE, always current (winject-build).
+# The Intel RST/VMD storage drivers for WinPE (winject-build).
 build_drivers_once() {
-  run_step "Intel driver pull" winject-build /usr/local/bin/winject-build --out "$DRIVERS_OUT" --work "$CONFIG/winject-work" \
-    || warn "Intel driver pull failed; leaving the current drivers in place"
+  run_step "Intel driver pull" winject-build /usr/local/bin/winject-build --out "$DRIVERS_OUT" --work "$CONFIG/winject-work" "${UPDATE_KEEP[@]}" \
+    || { warn "Intel driver pull failed; leaving the current drivers in place"; return 1; }
 }
 
 # First-logon stage (drivers, runtimes, your software, then provisioning packages):
@@ -211,36 +215,45 @@ stage_firstlogon() {
   true
 }
 
-# Answer file from a Schneegans generator link. The link holds every setting (and the
-# local admin password), so it is never logged. The download is compared with the
-# current file and only replaces it when the generator's output actually differs, so an
-# unchanged result touches nothing downstream.
-fetch_autounattend() {
-  local url out="$AUTOINSTALL_DIR/autounattend.xml" tmp
-  # Container templates can hold the link XML-escaped more than once. (The "\&" matters: in
-  # bash 5.2 a bare & in the replacement stands for the matched text.)
-  url="$AUTOUNATTEND_URL"; for _ in 1 2 3; do url="${url//&amp;/\&}"; done
-  if ! [[ "$url" =~ ^https://(www\.)?schneegans\.de/windows/unattend-generator/[^?]*\?.+ ]]; then
-    warn "AUTOUNATTEND_URL is not a schneegans.de unattend-generator link with settings; ignoring it"; return 0
+# A Schneegans answer file is kept current: the generator writes your selections (its
+# "Bookmark selection" link) as the file's first comment, and at each update check the
+# generator builds the file again from them, with its current fixes for new Windows releases.
+# The rebuild goes to $SCHNEEGANS_DIR (with the link's SHA-256, so a replaced file is never
+# served an old rebuild) and wimguardium-stage serves it in place of your file, which is never
+# changed and is served as it is whenever there's no rebuild. The link holds the local admin
+# password (as the file does), so it is never logged.
+refresh_schneegans() {
+  local src link out="$SCHNEEGANS_DIR/autounattend.xml" tmp sha
+  src=$(answer_pick "$AUTOINSTALL_DIR") || src=""
+  if [ -z "$src" ] || ! link=$(schneegans_link "$src"); then
+    rm -rf "$SCHNEEGANS_DIR"
+    if [ -n "$src" ] && grep -qi 'schneegans\.de' "$src"; then
+      log "answer file: $(basename "$src")'s first comment isn't its Schneegans generator link, so it is served as it is and not kept current"
+    fi
+    return 0
   fi
+  if ! updates_on; then
+    rm -rf "$SCHNEEGANS_DIR"; log "answer file: $(basename "$src") served as it is: updates are off"; return 0
+  fi
+  mkdir -p "$SCHNEEGANS_DIR" && chmod 0700 "$SCHNEEGANS_DIR"
+  sha=$(printf '%s' "$link" | sha256sum | cut -d' ' -f1)
+  [ "$(cat "$SCHNEEGANS_DIR/link.sha256" 2>/dev/null)" = "$sha" ] || rm -f "$out" "$SCHNEEGANS_DIR/link.sha256"
   tmp="$out.part"
-  if ! curl -fsSL --proto =https --max-redirs 3 --max-time 60 -o "$tmp" "https://schneegans.de/windows/unattend-generator/download/?${url#*\?}" 2>/dev/null; then
-    rm -f "$tmp"; warn "answer file: the generator could not be reached; keeping the current file"; return 0
+  if ! ( umask 077; curl -fsSL --proto =https --max-redirs 3 --max-time 60 -o "$tmp" "https://schneegans.de/windows/unattend-generator/download/?${link#*\?}" ) 2>/dev/null; then
+    rm -f "$tmp"; warn "answer file: the Schneegans generator could not be reached; serving $([ -f "$out" ] && echo "its last rebuild of $(basename "$src")" || echo "$(basename "$src") as it is")"; return 1
   fi
   if [ "$(xmlstarlet sel -t -v 'local-name(/*)' "$tmp" 2>/dev/null)" != "unattend" ]; then
-    rm -f "$tmp"; warn "answer file: the generator returned something other than an answer file; keeping the current file"; return 0
+    rm -f "$tmp"; warn "answer file: the Schneegans generator returned something other than an answer file; serving $([ -f "$out" ] && echo "its last rebuild of $(basename "$src")" || echo "$(basename "$src") as it is")"; return 1
   fi
-  chmod 0600 "$tmp"
-  if same "$tmp" "$out"; then rm -f "$tmp"; log "answer file unchanged (generator output identical)"
+  if same "$tmp" "$out"; then rm -f "$tmp"; log "answer file: the Schneegans generator's rebuild of $(basename "$src") is unchanged"
   else
-    [ -f "$out" ] && log "answer file updated from the generator link" || log "answer file generated from the generator link"
-    mv -f "$tmp" "$out"
+    if [ -f "$out" ]; then log "answer file: the Schneegans generator's rebuild of $(basename "$src") changed; serving the new one"
+    elif same "$tmp" "$src"; then log "answer file: $(basename "$src") is current with the Schneegans generator"
+    else log "answer file: $(basename "$src") rebuilt by the Schneegans generator from your selections, with its current changes"; fi
+    mv -f "$tmp" "$out"; printf '%s\n' "$sha" > "$SCHNEEGANS_DIR/link.sha256"
   fi
 }
-build_autounattend_once() {
-  [ -n "${AUTOUNATTEND_URL:-}" ] || return 0
-  run_step "answer file download" autounattend fetch_autounattend
-}
+build_schneegans_once() { run_step "Schneegans answer file" schneegans refresh_schneegans; }
 
 # Answer file from a Winhance configuration (.winhance) in the answer-file folder, made with
 # Winhance's own generator, built from its latest release (winhance-build). Without one, the
@@ -253,9 +266,8 @@ build_winhance_once() {
     return 0
   fi
   if [ ${#cfgs[@]} -gt 1 ]; then warn "several Winhance configurations in the answer-file folder; using none of them"; return 0; fi
-  if [ -n "${AUTOUNATTEND_URL:-}" ]; then warn "AUTOUNATTEND_URL makes the answer file, so $(basename "${cfgs[0]}") is not used"; return 0; fi
-  run_step "Winhance answer file" winhance /usr/local/bin/winhance-build --state "$WINHANCE_DIR" --dotnet "$DOTNET_DIR" --config "${cfgs[0]}" --out "$AUTOINSTALL_DIR/autounattend.xml" \
-    || warn "no answer file made from $(basename "${cfgs[0]}") this time; the current answer file stays in place"
+  run_step "Winhance answer file" winhance /usr/local/bin/winhance-build --state "$WINHANCE_DIR" --dotnet "$DOTNET_DIR" --config "${cfgs[0]}" --out "$AUTOINSTALL_DIR/autounattend.xml" "${UPDATE_KEEP[@]}" \
+    || { warn "no answer file made from $(basename "${cfgs[0]}") this time; the current answer file stays in place"; return 1; }
 }
 
 # Build what is served (WinPE, boot configuration, install share, service settings).
@@ -265,12 +277,78 @@ stage_serve() {
   touch "$RUN_DIR/staged"   # services start after the first pass, never on stale settings
 }
 media_stamp() { cat "$MEDIA_DIR/.built" 2>/dev/null; find "$ISO_DIR" -maxdepth 1 -type f -iname '*.iso' -printf '%f %s %T@\n' 2>/dev/null | sort; }
-run_builders() {
-  build_autounattend_once; build_winhance_once; build_ppkg_once; build_drivers_once; build_isos_once
-  stage_firstlogon; stage_serve
+
+# ---------------------------------------------------------------- update handler
+# Everything the container keeps up to date from elsewhere goes through here, at each check
+# (container start, and daily with AUTO_UPDATE_SCHEDULE). A feature takes part while it is in
+# use: its setting is on, or the files of yours it works from are present. AUTO_UPDATE (default
+# true) is the one switch for all of them: false keeps what is there, and builds only what is
+# missing or made from files of yours that changed. Nothing newer is fetched (every builder
+# takes --keep for that). Each check ends with one line saying what happened to each feature.
+#
+#   feature                in use while                         brought up to date from
+#   Winhance               one .winhance in /config/autoinstall Winhance's releases, the .NET SDK
+#   Schneegans answer file a Schneegans answer file there       the Schneegans generator
+#   Intel drivers          always                               Intel's downloads
+#   ISO imports            ISOs in /iso                         (your ISOs) Tiny11's stock answer files
+#   Windows                no ISO of yours in /iso              Microsoft's Windows Update catalog
+#
+# (The enrollment package's renewal is not an update: see build_ppkg_once.)
+updates_on() { setting_bool AUTO_UPDATE true; }
+UPDATE_KEEP=() UPDATE_SUMMARY=()
+feature_in_use() {
+  local a
+  case "$1" in
+    winhance)   [ "$(find "$AUTOINSTALL_DIR" -maxdepth 1 -type f -iname '*.winhance' 2>/dev/null | wc -l)" -eq 1 ] ;;
+    schneegans) a=$(answer_pick "$AUTOINSTALL_DIR") && schneegans_link "$a" >/dev/null ;;
+    drivers)    true ;;
+    isos)       [ -n "$(user_isos)" ] ;;
+    windows)    [ -z "$(user_isos)" ] ;;
+  esac
+}
+# feature_state FEATURE -> a fingerprint of what the feature holds (empty: nothing yet).
+feature_state() {
+  local f
+  case "$1" in
+    winhance)   [ -f "$WINHANCE_DIR/build/.stamp" ] && cat "$WINHANCE_DIR/build/.stamp" "$WINHANCE_DIR/.generated" 2>/dev/null && ls "$DOTNET_DIR" 2>/dev/null ;;
+    schneegans) f="$SCHNEEGANS_DIR/autounattend.xml"; [ -f "$f" ] || f=$(answer_pick "$AUTOINSTALL_DIR")   # what is served
+                sha256sum "$f" 2>/dev/null | cut -c1-32 ;;
+    drivers)    cat "$DRIVERS_OUT/.state" 2>/dev/null ;;
+    isos)       jq -c '[.isos[] | select(.status == "imported") | .id]' "$ISO_IMAGES/imports.json" 2>/dev/null
+                sha256sum "$ISO_IMAGES/stock-answer-files.txt" 2>/dev/null | cut -c1-32 ;;
+    windows)    cat "$MEDIA_DIR/.built" 2>/dev/null ;;
+  esac
+  true
+}
+# update_step LABEL FEATURE STEP -> run STEP, the feature's builder; a feature in use goes in the
+# summary. (STEP runs either way: it tidies up after a feature no longer in use.)
+update_step() {
+  feature_in_use "$2" || { "$3"; return 0; }
+  local before after rc=0 r
+  before=$(feature_state "$2"); "$3" || rc=$?; after=$(feature_state "$2")
+  if [ $rc -ne 0 ]; then r="failed (the last one stays)"
+  elif [ -z "$before" ] && [ -n "$after" ]; then r=built
+  elif [ "$before" != "$after" ]; then r=changed
+  elif updates_on; then r=current
+  else r=kept; fi
+  UPDATE_SUMMARY+=("$1 $r")
+}
+update_all() {
+  UPDATE_KEEP=() UPDATE_SUMMARY=()
+  updates_on || UPDATE_KEEP=(--keep)
+  update_step "Winhance" winhance build_winhance_once
+  update_step "Schneegans answer file" schneegans build_schneegans_once
+  update_step "Intel drivers" drivers build_drivers_once
+  update_step "ISO imports" isos build_isos_once
+  stage_firstlogon; stage_serve   # serve with what's there while Windows downloads
   local before; before=$(media_stamp)
-  build_media_once
+  update_step "Windows" windows build_media_once
   [ "$(media_stamp)" = "$before" ] || stage_serve
+  log "update check done$(updates_on || echo " (updates are off: AUTO_UPDATE=false)"): $(printf '%s, ' "${UPDATE_SUMMARY[@]}" | sed 's/, $//')"
+}
+run_builders() {
+  build_ppkg_once   # outside the update handler (see build_ppkg_once)
+  update_all
   true
 }
 prov_waiting() { prov_on && [ ! -f "$ENTRA_DIR/credential.json" ]; }
@@ -374,11 +452,12 @@ expire_next=0
 
 sched=$(parse_schedule "${AUTO_UPDATE_SCHEDULE:-}")
 next_epoch=""
+if updates_on; then what="Auto-update"; else what="Auto-update off (AUTO_UPDATE=false; only what is missing, or made from files of yours that changed, is built)"; fi
 if [ -n "$sched" ]; then
   next_epoch=$(next_occurrence "$sched")
-  log "Auto-update: at container start, and daily at ${sched:0:2}:${sched:2:2} local (next $(date -d "@$next_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null))"
+  log "$what: checks at container start, and daily at ${sched:0:2}:${sched:2:2} local (next $(date -d "@$next_epoch" '+%Y-%m-%d %H:%M' 2>/dev/null))"
 else
-  log "Auto-update: at container start only (set AUTO_UPDATE_SCHEDULE=HHMM for a daily check too)"
+  log "$what: checks at container start only (set AUTO_UPDATE_SCHEDULE=HHMM for a daily check too)"
 fi
 
 stop() {

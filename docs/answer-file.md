@@ -6,26 +6,28 @@
 - **Other answer files** run through Windows Setup, which installs from the share. (A network-booted WinPE makes Setup look for a Windows Deployment Services server; the container clears the boot information it reads that from, once the share is connected, so Setup runs as it does from a USB stick. Setup carries the drivers WinPE loaded into the new Windows; not yet confirmed on Intel VMD hardware.)
 - **No answer file:** Windows Setup runs interactively, installing from the share.
 
-The answer file is `autounattend.xml` in `/config/autoinstall/`, or generated from your [Schneegans link](#answer-file-from-a-schneegans-generator-link) or your [Winhance configuration](#answer-file-from-a-winhance-configuration). It picks the Windows edition to install. It is served as a copy with two additions: the [software stage's](software.md) first-logon command and the [firmware-installer block](firmware-software.md). Your file is never changed. Your answer file usually holds a local admin password, so keep it in appdata and out of any repository.
+The answer file is `autounattend.xml` in `/config/autoinstall/`, kept current by the [Schneegans generator](#schneegans-answer-files-kept-current), or made from your [Winhance configuration](#answer-file-from-a-winhance-configuration). It picks the Windows edition to install. It is served as a copy with two additions: the [software stage's](software.md) first-logon command and the [firmware-installer block](firmware-software.md). Your file is never changed. Your answer file usually holds a local admin password, so keep it in appdata and out of any repository.
 
-## Answer file from a Schneegans generator link
+## Schneegans answer files, kept current
 
-If you build your `autounattend.xml` with Christoph Schneegans' [unattend generator](https://schneegans.de/windows/unattend-generator/), you don't have to copy the file over at all. Paste the generator link into `AUTOUNATTEND_URL`. That's the address the generator's *Bookmark selection* button gives you, and the link it writes into the file's first comment.
+Put the `autounattend.xml` from Christoph Schneegans' [unattend generator](https://schneegans.de/windows/unattend-generator/) in `/config/autoinstall/` and leave its first comment in place: that comment is your generator link, the same one its *Bookmark selection* button gives you, and it holds your selections. At each update check the generator rebuilds the file from your selections, so its fixes and improvements for new Windows releases come through without you downloading the file again.
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `AUTOUNATTEND_URL` | *(empty)* | Your generator link. The container generates `/config/autoinstall/autounattend.xml` from it (replacing a hand-placed one). The link holds your local admin password, so it's never logged; mask it |
+With [`AUTO_UPDATE=false`](../README.md#updates) your file is served exactly as it is.
 
-At each update check the container downloads the generator's output for your link (one request, about 66 KB) and compares it with the current file. **It only replaces the file when the output actually differs**, so an unchanged result changes nothing that is served. If the site can't be reached or returns something that isn't an answer file, the current file stays. The generator is actively maintained and tracks new Windows releases, so regenerating picks up its fixes for new Windows builds.
+- **Your file is never changed.** The rebuild is kept in `/config/schneegans` and served in its place; your file stays the fallback. If the site can't be reached, or returns something that isn't an answer file, the last rebuild is served, or your file when there is none yet.
+- **One request per check** (about 66 KB). The served file changes only when the generator's output does.
+- **To change a setting,** open your link (or import the file) in the generator, change it there and put the new file in the folder. Edits made to the file by hand are replaced by the rebuild; to serve a hand-edited file as it is, remove its first comment.
+- **A file whose first comment isn't its generator link** is served as it is, and the log says it isn't kept current.
+- **The link holds your local admin password,** as the file does. The container never logs it, and keeps the rebuild readable only by its own user.
 
 ## Answer file from a Winhance configuration
 
 [Winhance](https://github.com/memstechtips/Winhance) builds answer files in its Builder mode. Save your selections there as a configuration file (`.winhance`) and put it in `/config/autoinstall/`: the container makes `autounattend.xml` from it with Winhance's own generator, the one Winhance runs for `--generate-autounattend`.
 
 - **Winhance isn't part of WIMguardium.** While a `.winhance` file is present, the container downloads the source of Winhance's latest release from GitHub and builds the generator with the current .NET 11 SDK, Microsoft's newest release (checked against Microsoft's SHA-512, kept in `/config/dotnet` and updated to each new .NET 11 release at the update checks). The SDK takes about 630 MB and the generator about 80 MB in `/config/winhance`; a build takes a few minutes. Then the container runs the generator. Only the small program that runs the generator, and stand-ins for the parts of Winhance that work only on Windows, are WIMguardium's ([`wimguardium/winhance`](../wimguardium/winhance)).
-- **Always current.** At each update check the container looks for a newer Winhance release and builds it. The answer file is made again when the release or your configuration changes, and is otherwise left as it is.
+- **Always current.** At each update check the container looks for a newer Winhance release and builds it. The answer file is made again when the release or your configuration changes, and is otherwise left as it is. With `AUTO_UPDATE=false` the current build and SDK stay, and a changed configuration is still made into a new answer file.
 - **Fail-safe.** If a release can't be downloaded or doesn't build, or its generator fails on your configuration, the last working build stays in use and the log says why. The same happens if a release changes a part of Winhance that a stand-in replaces (the folder permissions its scripts set): that release isn't used until WIMguardium is updated for it.
-- **Your other answer files are safe.** The container only replaces an `autounattend.xml` that Winhance generated. If one from anywhere else is in the folder, it stays and the log says so; remove it to use the configuration. Use one `.winhance` file, and not together with `AUTOUNATTEND_URL` (the link wins).
+- **Your other answer files are safe.** The container only replaces an `autounattend.xml` that Winhance generated. If one from anywhere else is in the folder, it stays and the log says so; remove it to use the configuration. Use one `.winhance` file.
 - **Removing the `.winhance` file** removes `/config/winhance` and `/config/dotnet`. The last answer file made from it stays.
 
 Two things differ from running Winhance on a PC:
