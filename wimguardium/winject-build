@@ -53,6 +53,14 @@ OUT="${OUT%/}"; WORK="${WORK:-$OUT.work}"
 UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
 CDR="https://cdrdv2.intel.com/v1/dl/getContent"
 MIRROR="https://downloadmirror.intel.com"
+# Where a page's lookup no longer works but its last release is still on Intel's mirror:
+# page -> "bucket|SHA-256 Intel publishes for $EXE_NAME on the page". Only for driver lines
+# Intel has finished (no new releases), so the pinned file can't go stale.
+declare -A FALLBACK=(
+  # 8th/9th Gen, 17.11.3.1010.2 (2023-04-14, the line's last release); its getContent lookup
+  # returns Intel's 404 since 2026-12. https://www.intel.com/content/www/us/en/download/19755/
+  [19755]="773230|BC077F9C784305330DF66195FF8C96FCE753B1E370189A6E036005B9E589F7AD"
+)
 
 for t in curl 7z sha256sum; do command -v "$t" >/dev/null 2>&1 || die "missing dependency: $t"; done
 mkdir -p "$WORK"
@@ -68,23 +76,28 @@ resolve_bucket(){
 }
 
 # For each page: find the current bucket, note the SetupRST.exe it offers (size+etag as a
-# cheap version signal without downloading the whole 8 MB). Fills PLAN (id|bucket|sig).
-PLAN=()
+# cheap version signal without downloading the whole 8 MB). Fills PLAN (id|bucket|sig|sha256,
+# the hash only for a pinned fallback). A page that can't be planned goes to MISSING.
+PLAN=(); MISSING=()
 plan_drivers(){
-  local id bucket url sig
+  local id bucket url sig sha
   IFS=',' read -ra IDS <<< "$PAGES"
   for id in "${IDS[@]}"; do
     id=$(echo "$id" | tr -d ' '); [ -n "$id" ] || continue
-    bucket=$(resolve_bucket "$id")
-    [ -n "$bucket" ] || { warn "page $id did not resolve to a download bucket; skipping"; continue; }
+    bucket=$(resolve_bucket "$id"); sha=""
+    if [ -z "$bucket" ] && [ -n "${FALLBACK[$id]:-}" ]; then
+      IFS='|' read -r bucket sha <<< "${FALLBACK[$id]}"
+      log "page $id did not resolve; using Intel's last release for it (bucket $bucket, checked against Intel's SHA-256)"
+    fi
+    [ -n "$bucket" ] || { warn "page $id did not resolve to a download bucket"; MISSING+=("$id"); continue; }
     url="$MIRROR/$bucket/$EXE_NAME"
     # HEAD for a cheap version signal (ETag, else Content-Length) without the 8 MB download;
     # don't fail the whole run on one page.
     sig=$(curl -fsSI -A "$UA" --max-time 30 "$url" 2>/dev/null | tr -d '\r' \
           | awk 'BEGIN{e="";c=""} tolower($1)=="etag:"{e=$2} tolower($1)=="content-length:"{c=$2} END{print (e!=""?e:c)}')
-    [ -n "$sig" ] || { warn "$EXE_NAME not found for page $id (bucket $bucket); skipping"; continue; }
+    [ -n "$sig" ] || { warn "$EXE_NAME not found for page $id (bucket $bucket)"; MISSING+=("$id"); continue; }
     log "driver page $id -> bucket $bucket ($EXE_NAME sig $sig)"
-    PLAN+=("$id|$bucket|$sig")
+    PLAN+=("$id|$bucket|$sig|$sha")
   done
 }
 
@@ -93,17 +106,21 @@ plan_drivers(){
 fingerprint(){
   {
     echo "layout 4"   # bump when the output layout changes (4: a folder per page, no archive)
-    [ "${#PLAN[@]}" -gt 0 ] && printf '%s\n' "${PLAN[@]}"
+    [ "${#PLAN[@]}" -gt 0 ] && printf '%s\n' "${PLAN[@]%|*}"   # the hash adds nothing to the signal
+    [ "${#KEPT[@]}" -gt 0 ] && printf 'kept %s\n' "${KEPT[@]}"
     true
   } | sha256sum | cut -d' ' -f1
 }
 
 # pull_and_extract id bucket -> stages drivers under $STAGE/rst-<id>/
 pull_and_extract(){
-  local id="$1" bucket="$2" exe="$WORK/setup-$id.exe" d="$WORK/x-$id"
+  local id="$1" bucket="$2" sha="${3:-}" exe="$WORK/setup-$id.exe" d="$WORK/x-$id"
   rm -rf "$d"; mkdir -p "$d"
   log "downloading $EXE_NAME (page $id, bucket $bucket)"
   curl -fsSL --retry 3 -A "$UA" --max-time 300 -o "$exe" "$MIRROR/$bucket/$EXE_NAME" || die "driver download failed (page $id)"
+  if [ -n "$sha" ]; then
+    [ "$(sha256sum "$exe" | cut -d' ' -f1)" = "${sha,,}" ] || die "$EXE_NAME for page $id doesn't match Intel's published SHA-256"
+  fi
   # SetupRST.exe is a packed PE: the payload is a zip embedded in its .text section.
   # First unpack the PE sections, then unpack .text as an archive.
   7z x -y -o"$d/pe" "$exe" >/dev/null 2>&1 || die "7z could not open $EXE_NAME (page $id)"
@@ -130,15 +147,16 @@ pull_and_extract(){
 # ----------------------------------------------------------------- main
 if [ "$KEEP" = 1 ] && [ "$FORCE" = 0 ] && [ -f "$STATE" ]; then log "keeping the current Intel drivers: updates are off"; exit 0; fi
 plan_drivers
-[ "${#PLAN[@]}" -gt 0 ] || die "no Intel drivers could be resolved"
-# A transient Intel CDN hiccup must not replace a complete set with one missing a
-# generation: if some pages didn't resolve and drivers exist, keep them for now.
-if [ "$FORCE" = 0 ] && [ -d "$OUT" ]; then
-  want=$(echo "$PAGES" | tr ',' '\n' | tr -d ' ' | grep -c .)
-  if [ "${#PLAN[@]}" -lt "$want" ]; then
-    warn "only ${#PLAN[@]} of $want driver pages resolved; keeping the current drivers until all do"
-    exit 0
-  fi
+# A page Intel can't be asked about right now must not cost a generation, nor hold back the
+# others: its last good folder is carried into the new set, and the rest update as usual.
+KEPT=()
+for id in "${MISSING[@]}"; do
+  if [ -d "$OUT/rst-$id" ]; then KEPT+=("$id"); log "keeping the current driver for page $id until it resolves again"
+  else warn "no driver for page $id yet; it is added once the page resolves"; fi
+done
+if [ "${#PLAN[@]}" -eq 0 ]; then
+  [ -d "$OUT" ] || die "no Intel drivers could be resolved"
+  warn "no Intel driver page resolved; keeping the current drivers"; exit 0
 fi
 
 FP=$(fingerprint)
@@ -148,7 +166,8 @@ fi
 [ "$DRYRUN" = 0 ] || { log "dry-run: would pull ${#PLAN[@]} driver page(s) into $OUT"; exit 0; }
 
 STAGE="$WORK/stage"; rm -rf "$STAGE"; mkdir -p "$STAGE"
-for row in "${PLAN[@]}"; do IFS='|' read -r id bucket _sig <<< "$row"; pull_and_extract "$id" "$bucket"; done
+for row in "${PLAN[@]}"; do IFS='|' read -r id bucket _sig sha <<< "$row"; pull_and_extract "$id" "$bucket" "$sha"; done
+for id in "${KEPT[@]}"; do cp -a "$OUT/rst-$id" "$STAGE/"; done
 echo "$FP" > "$STAGE/.state"
 swap_dir "$STAGE" "$OUT"
 log "done: $OUT ($(du -sh "$OUT" | cut -f1))"
