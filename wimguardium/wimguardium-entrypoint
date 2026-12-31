@@ -259,19 +259,40 @@ refresh_schneegans() {
 }
 build_schneegans_once() { run_step "Schneegans answer file" schneegans refresh_schneegans; }
 
-# Answer file from a Winhance configuration (.winhance) in the answer-file folder, made with
-# Winhance's own generator, built from its latest release (winhance-build). Without one, the
-# generator's folder goes.
+# Answer file made with Winhance's own generator, built from its latest release (winhance-build),
+# from either:
+#  - a Winhance configuration (.winhance) in the answer-file folder: made into autounattend.xml
+#    there (only ever replacing one Winhance made);
+#  - else an answer file Winhance made, which carries the settings it was made from: made again
+#    from them into $WINHANCE_DIR, which wimguardium-stage serves in its place (your file is never
+#    changed). With updates off it is served as it is, like a Schneegans file.
+# With neither, the generator's folder goes.
+winhance_source() {
+  local cfgs a; mapfile -t cfgs < <(find "$AUTOINSTALL_DIR" -maxdepth 1 -type f -iname '*.winhance' 2>/dev/null | sort)
+  [ ${#cfgs[@]} -gt 1 ] && return 2
+  [ ${#cfgs[@]} -eq 1 ] && { printf '%s' "${cfgs[0]}"; return 0; }
+  a=$(answer_pick "$AUTOINSTALL_DIR") && winhance_made "$a" && { printf '%s' "$a"; return 0; }
+  return 1
+}
 build_winhance_once() {
-  local cfgs; mapfile -t cfgs < <(find "$AUTOINSTALL_DIR" -maxdepth 1 -type f -iname '*.winhance' 2>/dev/null | sort)
-  if [ ${#cfgs[@]} -eq 0 ]; then
+  local src rc=0 out="$AUTOINSTALL_DIR/autounattend.xml"
+  src=$(winhance_source) || rc=$?
+  if [ $rc -eq 2 ]; then warn "several Winhance configurations in the answer-file folder; using none of them"; return 0; fi
+  if [ $rc -ne 0 ]; then
     # (The .NET SDK goes too while Winhance is its only user.)
-    { [ -d "$WINHANCE_DIR" ] || [ -d "$DOTNET_DIR" ]; } && { rm -rf "$WINHANCE_DIR" "$DOTNET_DIR"; log "no Winhance configuration: its generator and the .NET SDK removed"; }
+    { [ -d "$WINHANCE_DIR" ] || [ -d "$DOTNET_DIR" ]; } && { rm -rf "$WINHANCE_DIR" "$DOTNET_DIR"; log "no Winhance configuration or answer file: its generator and the .NET SDK removed"; }
     return 0
   fi
-  if [ ${#cfgs[@]} -gt 1 ]; then warn "several Winhance configurations in the answer-file folder; using none of them"; return 0; fi
-  run_step "Winhance answer file" winhance /usr/local/bin/winhance-build --state "$WINHANCE_DIR" --dotnet "$DOTNET_DIR" --config "${cfgs[0]}" --out "$AUTOINSTALL_DIR/autounattend.xml" "${UPDATE_KEEP[@]}" \
-    || { warn "no answer file made from $(basename "${cfgs[0]}") this time; the current answer file stays in place"; return 1; }
+  if [[ "$src" == *.xml || "$src" == *.XML ]]; then
+    out="$WINHANCE_DIR/autounattend.xml"
+    if ! updates_on; then
+      rm -f "$out" "$WINHANCE_DIR/source.sha256"; log "answer file: $(basename "$src") served as it is: updates are off"; return 0
+    fi
+  fi
+  run_step "Winhance answer file" winhance /usr/local/bin/winhance-build --state "$WINHANCE_DIR" --dotnet "$DOTNET_DIR" --config "$src" --out "$out" "${UPDATE_KEEP[@]}" \
+    || { warn "no answer file made from $(basename "$src") this time; $([ "$out" = "$WINHANCE_DIR/autounattend.xml" ] && echo "serving its last rebuild if it is of the same file, otherwise the file as it is" || echo "the current answer file stays in place")"; return 1; }
+  [ "$out" = "$WINHANCE_DIR/autounattend.xml" ] && { sha256sum < "$src" | cut -d' ' -f1 > "$WINHANCE_DIR/source.sha256"; }
+  return 0
 }
 
 # Build what is served (WinPE, boot configuration, install share, service settings).
@@ -291,7 +312,8 @@ media_stamp() { cat "$MEDIA_DIR/.built" 2>/dev/null; find "$ISO_DIR" -maxdepth 1
 # takes --keep for that). Each check ends with one line saying what happened to each feature.
 #
 #   feature                in use while                         brought up to date from
-#   Winhance               one .winhance in /config/autoinstall Winhance's releases, the .NET SDK
+#   Winhance               one .winhance, or a Winhance answer  Winhance's releases, the .NET SDK
+#                          file, in /config/autoinstall
 #   Schneegans answer file a Schneegans answer file there       the Schneegans generator
 #   Intel drivers          always                               Intel's downloads
 #   ISO imports            ISOs in /iso                         (your ISOs) Tiny11's stock answer files
@@ -303,7 +325,7 @@ UPDATE_KEEP=() UPDATE_SUMMARY=()
 feature_in_use() {
   local a
   case "$1" in
-    winhance)   [ "$(find "$AUTOINSTALL_DIR" -maxdepth 1 -type f -iname '*.winhance' 2>/dev/null | wc -l)" -eq 1 ] ;;
+    winhance)   winhance_source >/dev/null ;;
     schneegans) a=$(answer_pick "$AUTOINSTALL_DIR") && schneegans_link "$a" >/dev/null ;;
     drivers)    true ;;
     isos)       [ -n "$(user_isos)" ] ;;

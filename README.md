@@ -32,7 +32,7 @@ This is the network boot Microsoft documents in [Configure a PXE server to load 
 ## Supported integrations
 
 - **[Schneegans unattend generator](https://schneegans.de/windows/unattend-generator/).** Put the generator's `autounattend.xml` in the answer-file folder: at each update check the generator rebuilds it from your selections, so its fixes for new Windows releases come through without downloading it again. See [Schneegans answer files, kept current](docs/answer-file.md#schneegans-answer-files-kept-current).
-- **[Winhance](https://github.com/memstechtips/Winhance).** Put your Winhance configuration (`.winhance`) in the answer-file folder: the container makes the answer file from it with Winhance's own generator, built from its latest release, and keeps it current. See [Answer file from a Winhance configuration](docs/answer-file.md#answer-file-from-a-winhance-configuration).
+- **[Winhance](https://github.com/memstechtips/Winhance).** Put an answer file Winhance made (yours, or [UnattendedWinstall's](https://github.com/memstechtips/UnattendedWinstall)), or your Winhance configuration (`.winhance`), in the answer-file folder: the container makes the answer file with Winhance's own generator, built from its latest release, from the settings it carries, and keeps it current. See [Answer files from Winhance](docs/answer-file.md#answer-files-from-winhance-kept-current).
 - **[OSDCloud](https://github.com/OSDeploy/OSD).** Network-boot an OSDCloud ISO with Secure Boot on, and it deploys as it would from a USB stick. See [Example: OSDCloud](docs/own-iso.md#example-osdcloud).
 - **[ImmyBot](https://www.immy.bot).** Put its provisioning package in the provisioning folder and each device hands itself to ImmyBot after the build: the recommended route for multi-tenant. See [ImmyBot](docs/immybot.md).
 - **[Office Customization Tool](https://config.office.com/deploymentsettings).** Put its configuration file in the software folder and Microsoft 365 Apps installs during the build. See [Your software](docs/software.md#your-software).
@@ -114,7 +114,7 @@ The running container checks at start, or daily with `AUTO_UPDATE_SCHEDULE`, and
 | Windows | `DOWNLOAD_WINDOWS=true` (the default) | Microsoft's Windows Update catalog |
 | Intel drivers | Always | Intel's downloads |
 | Schneegans answer file | One is in `/config/autoinstall` | The Schneegans generator, from your selections |
-| Winhance | A `.winhance` file is in `/config/autoinstall` | Winhance's releases and the .NET SDK |
+| Winhance | A `.winhance` file, or an answer file Winhance made, is in `/config/autoinstall` | Winhance's releases and the .NET SDK |
 | ISO imports | ISOs in `/iso` | Your ISOs; the list of Tiny11's stock answer files |
 
 Each check ends with one log line saying, for each feature, whether it was current, changed, built or failed. `AUTO_UPDATE=false` turns updates off for all of them at once: what is there is kept (the log says `kept`), and only what is missing, or made from files of yours that changed, is built. A new ISO, a changed Winhance configuration or a new answer file is still used. The enrollment package's token is renewed either way, so enrollment keeps working. The container's own tools (Samba, dnsmasq and the other Ubuntu packages) are part of the image. It is rebuilt weekly on the newest Ubuntu LTS with their latest security fixes, and published to `ghcr.io` only after its tests pass: the proxy DHCP answers, the TFTP downloads and the log's account of a network boot.
@@ -168,7 +168,7 @@ The first-logon stage uses these projects at build time (none of their code is i
 - [Get-MSStoreInstaller](https://www.powershellgallery.com/packages/Get-MSStoreInstaller), MIT: Microsoft Store download links.
 - [OEMScout](https://github.com/consigcody94/OEMScout), consigcody94, MIT: the approach for the vendor support checks.
 
-A Winhance configuration becomes an answer file through [Winhance](https://github.com/memstechtips/Winhance), Marco du Plessis, [PolyForm Shield 1.0.0](https://github.com/memstechtips/Winhance/blob/main/LICENSE): the container downloads its release source and builds its generator when you use one. None of Winhance is in this repository or the image.
+A Winhance configuration or answer file is made into the served answer file through [Winhance](https://github.com/memstechtips/Winhance), Marco du Plessis, [PolyForm Shield 1.0.0](https://github.com/memstechtips/Winhance/blob/main/LICENSE): the container downloads its release source and builds its generator when you use one. None of Winhance is in this repository or the image.
 
 The logo ([brand files and guide](brand/)): feather icon made by [Lorc](https://lorcblog.blogspot.com), [game-icons.net](https://game-icons.net/1x1/lorc/feather.html), [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), modified; shield from [Lucide](https://lucide.dev), ISC, modified; letters from [Noto Sans](https://notofonts.github.io), SIL Open Font License 1.1.
 

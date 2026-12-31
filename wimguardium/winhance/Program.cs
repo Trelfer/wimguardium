@@ -1,5 +1,6 @@
-// WinhanceHost CONFIG OUT.xml -- make an answer file from a Winhance configuration (.winhance)
-// with Winhance's own headless generator (IHeadlessCliService), the one Winhance.exe runs for
+// WinhanceHost CONFIG OUT.xml -- make an answer file from a Winhance configuration (.winhance, or
+// an answer file Winhance made) with Winhance's own headless generator (IHeadlessCliService), the
+// one Winhance.exe runs for
 // --generate-autounattend. The Windows build it targets is the one the configuration names.
 using Microsoft.Extensions.DependencyInjection;
 using Winhance.Core.Features.Common.Interfaces;

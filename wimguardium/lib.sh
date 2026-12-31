@@ -66,6 +66,12 @@ schneegans_link(){
   [[ "$c" =~ ^https://(www\.)?schneegans\.de/windows/unattend-generator/[^?[:space:]]*\?[^[:space:]]+$ ]] || return 1
   printf '%s' "$c"
 }
+# winhance_made FILE -> FILE is an answer file Winhance made, with the settings it was made from
+# inside it (its urn:winhance:unattend Extensions, holding Generator and Config): Winhance's own
+# generator can make it again from them.
+winhance_made(){
+  [ "$(xmlstarlet sel -N w=urn:winhance:unattend -t -v 'count(/*/w:Extensions[w:Generator][w:Config])' "$1" 2>/dev/null)" = 1 ]
+}
 # swap_dir NEW DEST -> the directory NEW replaces DEST in one step (the old one is removed).
 swap_dir(){
   rm -rf "$2.old"

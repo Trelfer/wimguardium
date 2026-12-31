@@ -46,6 +46,7 @@ INTEL_DRIVERS="$CONFIG/injection/intel"       # the Intel RST/VMD drivers (winje
 CUSTOM="$CONFIG/injection/custom"            # your WinPE drivers ($WinPEDriver$) and custom files
 ANSWER_DIR="$CONFIG/autoinstall"
 SCHNEEGANS_DIR="$CONFIG/schneegans"          # your Schneegans answer file, as its generator rebuilt it
+WINHANCE_DIR="$CONFIG/winhance"              # your Winhance answer file, as its generator made it again
 STAGE_SRC="$CONFIG/firstlogon"               # the first-logon stage, from the entrypoint
 FALLBACK_DIR="$CONFIG/boot-fallback"         # devices given the fallback boot manager
 SMB_PASS_FILE="$CONFIG/.smb-password"
@@ -366,6 +367,13 @@ if [ -n "$answer" ] && [ -f "$SCHNEEGANS_DIR/autounattend.xml" ] && link=$(schne
   answer="$SCHNEEGANS_DIR/autounattend.xml"
 fi
 unset link
+# A Winhance answer file is served as Winhance's generator last made it again from the settings
+# inside it (the entrypoint's build_winhance_once), while that rebuild is of the same file.
+if [ -n "$answer" ] && [ -f "$WINHANCE_DIR/autounattend.xml" ] && winhance_made "$answer" \
+   && [ "$(sha256sum < "$answer" | cut -d' ' -f1)" = "$(cat "$WINHANCE_DIR/source.sha256" 2>/dev/null)" ]; then
+  log "answer file: $(basename "$answer"), as Winhance's generator made it again from the settings inside it"
+  answer="$WINHANCE_DIR/autounattend.xml"
+fi
 
 # ---------------------------------------------------------------- drivers and custom files
 # WinPE's drivers: the Intel RST/VMD set and yours (storage and network drivers are needed

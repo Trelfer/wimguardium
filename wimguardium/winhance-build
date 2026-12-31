@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# winhance-build -- make the answer file from a Winhance configuration (.winhance) with Winhance's
-# own generator, built here from the source of its latest release
+# winhance-build -- make the answer file from a Winhance configuration (.winhance), or again from
+# an answer file Winhance made, with Winhance's own generator, built here from the source of its
+# latest release
 # (https://github.com/memstechtips/Winhance). Winhance is not part of WIMguardium: its source is
 # downloaded when a configuration is present, and a new release is picked up at the next check.
 #
 #   winhance-build --state DIR --dotnet DIR --config FILE --out FILE [--keep]
+#
+# FILE (--config) is a .winhance configuration, or an answer file Winhance made: Winhance's
+# generator reads the settings it carries, and the pictures it carries with them, itself.
 #
 # --keep (the container passes it when AUTO_UPDATE=false): use the current build and SDK without
 # looking for a newer release; build only when there is none. A changed configuration is still
@@ -159,6 +163,6 @@ if [ -z "$used" ]; then
 fi
 chmod 0600 "$WORK/gen.xml"
 [ -f "$OUT" ] && log "answer file updated from $(basename "$CONFIG_FILE") (Winhance $(stamp_of release))" \
-              || log "answer file generated from $(basename "$CONFIG_FILE") (Winhance $(stamp_of release))"
+              || log "answer file made from $(basename "$CONFIG_FILE") (Winhance $(stamp_of release))"
 mv -f "$WORK/gen.xml" "$OUT"
 echo "$key" > "$STATE/.generated"
