@@ -58,6 +58,8 @@ Whichever file is served gets the first-logon software stage added to it as its 
 
 Tested in a VM with Secure Boot on: a Tiny11 ISO made with Tiny11's builder installed with Tiny11's own answer file, and with a Schneegans answer file, which ran unattended on Tiny11's image. The first-logon software stage ran on both.
 
+Also tested: an [AtlasOS](https://atlasos.net/) ISO made with Atlas Manager 0.6.2 (Windows 11 Pro). It installed with Atlas's own answer file, which asks for the product key, edition, disk, region and keyboard, and copies Atlas's files from the ISO's `$OEM$` folder. The software stage ran first; Atlas's own first-logon step then signed out, the account was asked to set a password, and Atlas Manager opened at the next sign-in, ready to install Atlas.
+
 ## Example: OSDCloud
 
 [OSDCloud](https://www.osdcloud.com) (David Segura / Recast Software) builds a WinPE that downloads Windows from Microsoft and deploys it with the OEM's driver pack, Autopilot settings and more. You don't need it to use WIMguardium, but if you deploy with OSDCloud, WIMguardium can network-boot it with Secure Boot on:
