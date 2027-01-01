@@ -200,22 +200,53 @@ function Invoke-Installer([string]$File, [string]$Arguments, [int]$Minutes = 30,
 
 # ---------------------------------------------------------------- winget
 $script:WingetShown = $false
+$script:NoWinget = $false
 # winget.exe of the newest registered App Installer. Looked up for every install: the Store
 # updates App Installer in the background after the first sign-in, which moves winget.exe
 # to a new folder (and cancels an install that is running at that moment).
+function Find-Winget {
+    $pkg = Get-AppxPackage -Name Microsoft.DesktopAppInstaller -ErrorAction SilentlyContinue | Sort-Object Version -Descending | Select-Object -First 1
+    $exe = if ($pkg) { Join-Path $pkg.InstallLocation 'winget.exe' }
+    if ($exe -and (Test-Path $exe)) { return $exe }
+}
+# A Windows without App Installer at all (LTSC, Tiny11 Core): winget from Microsoft's own
+# installer for it, Repair-WinGetPackageManager (Microsoft.WinGet.Client module), at most 15
+# minutes. https://learn.microsoft.com/windows/package-manager/winget/#install-winget-on-windows-sandbox
+function Install-WingetClient {
+    Step 'App Installer is not part of this Windows; installing winget with Microsoft.WinGet.Client'
+    $job = Start-Job -ScriptBlock {
+        $ProgressPreference = 'SilentlyContinue'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Install-PackageProvider -Name NuGet -Force | Out-Null
+        Install-Module -Name Microsoft.WinGet.Client -Repository PSGallery -Force -Scope AllUsers -AllowClobber | Out-Null
+        Import-Module Microsoft.WinGet.Client
+        Repair-WinGetPackageManager -AllUsers | Out-Null
+    }
+    if (Wait-Job $job -Timeout 900) { Receive-Job $job -ErrorAction SilentlyContinue 2>&1 | ForEach-Object { Step "  $_" } }
+    else { Step '  still running after 15 minutes; stopped it' }
+    Remove-Job $job -Force -ErrorAction SilentlyContinue
+}
 function Get-Winget {
+    if ($script:NoWinget) { return $null }
     $family = 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe'
     $wg = $null
     # On a fresh install the Store registers App Installer some time after the first
-    # sign-in; register it now (Microsoft's documented fix) and wait briefly.
+    # sign-in; register it now (Microsoft's documented fix) and wait briefly. A Windows that
+    # doesn't have App Installer at all says so when asked to register it.
+    $absent = $false
     for ($i = 0; $i -lt 12; $i++) {
-        $pkg = Get-AppxPackage -Name Microsoft.DesktopAppInstaller -ErrorAction SilentlyContinue | Sort-Object Version -Descending | Select-Object -First 1
-        $exe = if ($pkg) { Join-Path $pkg.InstallLocation 'winget.exe' }
-        if ($exe -and (Test-Path $exe)) { $wg = $exe; break }
-        if ($i -eq 0) { try { Add-AppxPackage -RegisterByFamilyName -MainPackage $family -ErrorAction Stop } catch { } }
+        $wg = Find-Winget; if ($wg) { break }
+        if ($i -eq 0) {
+            try { Add-AppxPackage -RegisterByFamilyName -MainPackage $family -ErrorAction Stop }
+            catch { if ($_.Exception.Message -match 'could not find|0x80073CF1') { $absent = $true; break } }
+        }
         Start-Sleep -Seconds 10
     }
-    if (-not $wg) { Step 'winget is not available on this device' }
+    if (-not $wg -and $absent) { Install-WingetClient; $wg = Find-Winget }
+    if (-not $wg) {
+        Step "winget is not available on this device$(if ($absent) { '; its items use their other sources' })"
+        if ($absent) { $script:NoWinget = $true }
+    }
     elseif (-not $script:WingetShown) { Step "winget $(& $wg --version)"; $script:WingetShown = $true }
     return $wg
 }
@@ -259,7 +290,7 @@ function Install-Winget([string]$Id, [string]$Override, [string]$Architecture, [
         # The package declares no machine-scope installer: retry with the package's default.
         if ($code -eq -1978335216) { Step '  no machine-scope installer declared; using the package default'; $code = Invoke-Winget $common }
         # Not started, or cancelled (E_ABORT) because App Installer was updating: once more.
-        if ($try -eq 1 -and ($null -eq $code -or $code -eq -2147467260)) { Step '  winget was interrupted (App Installer updating?); trying again'; Start-Sleep -Seconds 20; continue }
+        if ($try -eq 1 -and -not $script:NoWinget -and ($null -eq $code -or $code -eq -2147467260)) { Step '  winget was interrupted (App Installer updating?); trying again'; Start-Sleep -Seconds 20; continue }
         break
     }
     if ($null -eq $code) { Step '  winget did not run'; return $false }
