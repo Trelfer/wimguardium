@@ -52,7 +52,7 @@ FALLBACK_DIR="$CONFIG/boot-fallback"         # devices given the fallback boot m
 SMB_PASS_FILE="$CONFIG/.smb-password"
 BOOTMGR_GUID='{9dea862c-5cdd-4e70-acc1-f32b344d4795}'
 TFTP_WINDOW=16      # blocks per acknowledgement when the boot manager loads WinPE (RFC 7440)
-BASE_LAYOUT=3       # what extract_base keeps; a new value re-reads the media once
+BASE_LAYOUT=4       # what extract_base keeps; a new value re-reads the media once
 
 LOG_TAG=wimguardium-stage
 for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/lib.sh; do
@@ -206,6 +206,23 @@ extract_base(){
     ls "$new/own" | grep -qix 'winpeshl.ini' && echo winpeshl >> "$new/own-pe"
     log "$name has no install image: its entry starts its $kind WinPE, which runs its own deployment"
     log "  for it, the answer file, the first-logon software stage, the enrollment package and the firmware-installer block don't apply"
+  else
+    # The network install starts from winpeshl.ini, which WinPE reads only when Setup\CmdLine is
+    # its usual winpeshl.exe. Some modified media (Tiny11 Core) start Setup there directly, which
+    # on a network boot looks for a WDS server and stops: the served copy starts the usual way.
+    wimextract "$new/winpe.wim" 1 /Windows/System32/config/SYSTEM --dest-dir="$new" --no-acls >/dev/null 2>&1 || true
+    cl=$(hivexget "$new/SYSTEM" '\Setup' CmdLine 2>/dev/null | tr -d '\0')
+    case "${cl,,}" in
+      ''|winpeshl.exe|*\\winpeshl.exe) ;;
+      *setup.exe*)
+        printf 'Windows Registry Editor Version 5.00\n\n[\\Setup]\n"CmdLine"="winpeshl.exe"\n' > "$new/cmdline.reg"
+        if hivexregedit --merge "$new/SYSTEM" "$new/cmdline.reg" >/dev/null 2>&1 \
+           && echo "add '$new/SYSTEM' /Windows/System32/config/SYSTEM" | wimupdate "$new/winpe.wim" 1 >/dev/null 2>&1; then
+          log "$name: its WinPE starts $cl directly; the served copy starts it through WinPE's usual startup, so the network install runs"
+        else warn "$name: its WinPE starts $cl directly and could not be changed; the network install may stop with a WDS error"; fi ;;
+      *) warn "$name: its WinPE starts $cl instead of WinPE's usual startup; the network install may not run" ;;
+    esac
+    rm -f "$new/SYSTEM" "$new/cmdline.reg"
   fi
   # A modified Windows ISO (Tiny11, AtlasOS, ...) can carry an answer file and Setup files of
   # its own; Microsoft's media has neither. They're kept to be served as the ISO's own.
