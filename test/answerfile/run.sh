@@ -119,4 +119,36 @@ rc=0; "$ab" --first-logon "$cmd" "$w/plain.xml" "$w/none.xml" 2>/dev/null || rc=
 awk '{print} index($0, "<FirstLogonCommands>") {print; print "</FirstLogonCommands>"}' "$in" > "$w/two.xml"
 rc=0; "$ab" --first-logon "$cmd" "$w/two.xml" "$w/two-out.xml" 2>/dev/null || rc=$?
 [ "$rc" = 1 ] && [ ! -e "$w/two-out.xml" ] || fail "layout-error exit $rc"
+
+# A single-edition install image (--one-image): pe.cmd's IMG_PARAM line (as the Schneegans
+# generator writes it) or Setup's MetaData picks that image when it names another; a choice
+# that already matches (the name with %OS_VERSION%, or index 1) stays.
+IMG='cmd.exe /c &gt;&gt;X:\pe.cmd (echo:diskpart.exe /s X:\^%LAYOUT^%.txt&amp;echo:set ^"IMG_PARAM=/Name:^"Windows ^%OS_VERSION^% Pro^"^"&amp;echo:call :print ^"Applying^")'
+sed "s#<Path>cmd.exe /c &gt;&gt;X:\\\\pe.cmd (echo:@echo off)</Path>#<Path>$(printf '%s' "$IMG" | sed 's/[&#\\]/\\&/g')</Path>#" "$in" > "$w/img.xml"
+grep -qF 'IMG_PARAM=/Name:^"Windows ^%OS_VERSION^% Pro^"^"' "$w/img.xml" || fail "edition: fixture not built"
+r=$("$ab" --one-image "Windows 11 IoT Enterprise LTSC 2024 Evaluation" "$w/img.xml" "$w/out/img.xml" 2>/dev/null) || fail "edition: exit $?"
+[ "$r" = "changed edition" ] || fail "edition: status $r"
+p1=$(pe "$w/out/img.xml" | head -n1)
+[ "$p1" = '1|cmd.exe /c >>X:\pe.cmd (echo:diskpart.exe /s X:\^%LAYOUT^%.txt&echo:set ^"IMG_PARAM=/Index:1^"&echo:call :print ^"Applying^")' ] || fail "edition: pe.cmd line: $p1"
+rc=0; "$ab" --one-image "Windows 11 Pro" "$w/img.xml" "$w/out/img2.xml" 2>/dev/null || rc=$?
+[ "$rc" = 3 ] || fail "edition: matching name (with %OS_VERSION%) exit $rc"
+cat > "$w/setup.xml" <<'EOF'
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+	<settings pass="windowsPE">
+		<component name="Microsoft-Windows-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+			<ImageInstall><OSImage><InstallFrom>
+				<MetaData>
+					<Key>/IMAGE/NAME</Key>
+					<Value>Windows 11 Pro</Value>
+				</MetaData>
+			</InstallFrom></OSImage></ImageInstall>
+		</component>
+	</settings>
+</unattend>
+EOF
+r=$("$ab" --one-image "Windows 11 Professional" "$w/setup.xml" "$w/out/setup.xml" 2>/dev/null) || fail "edition setup: exit $?"
+[ "$r" = "changed edition" ] || fail "edition setup: status $r"
+[ "$(xmlstarlet sel -T $N -t -v '//u:MetaData/u:Key' -o '=' -v '//u:MetaData/u:Value' "$w/out/setup.xml")" = "/IMAGE/INDEX=1" ] || fail "edition setup: MetaData not index 1"
+rc=0; "$ab" --one-image "Windows 11 Pro" "$w/setup.xml" "$w/out/setup2.xml" 2>/dev/null || rc=$?
+[ "$rc" = 3 ] || fail "edition setup: matching name exit $rc"
 echo "answerfile-build: all checks passed"

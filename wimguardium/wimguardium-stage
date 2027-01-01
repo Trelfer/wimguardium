@@ -400,7 +400,7 @@ pass=$(cat "$SMB_PASS_FILE")
 declare -A runner
 stage_image(){
   local k="$1" name base="$IMAGES/$1" sh="$SHARE/$1" own_pe ans iso_answer="" stock served opts rc res
-  local iso_oem both f dest parts p m oem_mb pe_drv pe_drv_wim pe img want_fp out sname cname
+  local iso_oem both f dest parts p m oem_mb pe_drv pe_drv_wim pe img want_fp out sname cname names
   name=$(long "$k"); own_pe=$(own_pe_of "$k"); sname="${share_name[$k]}"; ans="$answer"
   cname=$(tr -d '&|<>^%"!' <<<"$name")   # for start.cmd: no characters cmd treats specially
   mkdir -p "$WORK/$k" "$sh"
@@ -428,6 +428,13 @@ stage_image(){
     opts=(--block-wpbt)
     if [ -f "$STAGE_SRC/\$OEM\$/\$\$/Setup/Scripts/wimguardium-software.ps1" ]; then
       opts+=(--first-logon "$(wimguardium-software-args --command 2>/dev/null)")
+    fi
+    # A single-edition install image (LTSC, UUP dump, a captured image): the answer file's
+    # edition choice can only mean that one.
+    img=$(ls "$sh"/sources/install.{wim,esd,swm} 2>/dev/null | head -n1)
+    if [ -n "$img" ]; then
+      mapfile -t names < <(wimlib-imagex info "$img" 2>/dev/null | sed -n 's/^Name: *//p')
+      [ ${#names[@]} -eq 1 ] && opts+=(--one-image "${names[0]}")
     fi
     rc=0; res=$(answerfile-build "${opts[@]}" "$ans" "$served") || rc=$?
     case $rc in

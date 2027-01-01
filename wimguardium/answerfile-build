@@ -2,7 +2,7 @@
 # answerfile-build -- make the copy of an answer file (autounattend.xml) that is served to
 # devices, with the container's additions. Your file is never changed; the copy follows it.
 #
-#   answerfile-build [--block-wpbt] [--first-logon CMD] IN OUT
+#   answerfile-build [--block-wpbt] [--first-logon CMD] [--one-image NAME] IN OUT
 #
 #   --block-wpbt      Add two lines to pe.cmd just before its final reboot, setting
 #                     DisableWpbtExecution in the new installation's registry (offline, so it
@@ -16,11 +16,15 @@
 #                     several processor architectures, into each one's block. A file without
 #                     FirstLogon commands gets the block, in its oobeSystem Shell-Setup
 #                     component (created, with its pass, where missing); nothing else changes.
+#   --one-image NAME  The install image holds one image, NAME (a single-edition ISO: LTSC,
+#                     UUP dump, a captured image). When the file picks another one (pe.cmd's
+#                     IMG_PARAM, or Setup's /IMAGE/NAME or /IMAGE/INDEX), it picks that one
+#                     instead: there is nothing else it could install. A logged change.
 #
 # Exit status and output:
 #   0  OUT holds the served copy. stdout: "changed" or "unchanged" (OUT rewritten only on a
 #      real change, so an unchanged copy keeps its timestamp), then what was applied:
-#      wpbt, first-logon.
+#      wpbt, first-logon, edition.
 #   3  nothing applies: serve IN itself (OUT is not touched).
 #   1  IN has an unexpected layout, or an error: serve IN itself (warning on stderr).
 #   2  usage error.
@@ -31,11 +35,12 @@ for WG_LIB in "${0%/*}/lib.sh" "${0%/*}/../lib.sh" /usr/local/lib/wimguardium/li
   [ -f "$WG_LIB" ] && break; done; . "$WG_LIB"
 usage(){ sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 
-wpbt=0 cmd=""
+wpbt=0 cmd="" one=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --block-wpbt)    wpbt=1; shift ;;
     --first-logon)   [ $# -ge 2 ] || usage; cmd="$2"; shift 2 ;;
+    --one-image)     [ $# -ge 2 ] || usage; one="$2"; shift 2 ;;
     -h|--help)       usage ;;
     --)              shift; break ;;
     -*)              log "unknown option $1"; usage ;;
@@ -60,12 +65,12 @@ if [ "$wpbt" = 1 ]; then
   if grep -qF "$PE_REBOOT" "$f"; then wp=1
   else warn "blocking firmware installers needs an answer file that installs through pe.cmd (Schneegans generator); $(basename "$f") does not, so firmware installers are not blocked"; fi
 fi
-[ "$flc" = 1 ] || [ "$wp" = 1 ] || exit 3
+[ "$flc" = 1 ] || [ "$wp" = 1 ] || [ -n "$one" ] || exit 3
 
 mkdir -p "$(dirname "$out")" || exit 1
 tmp="$out.tmp"; stats=$(mktemp) || exit 1
 src="$f"
-trap 'rm -f "$stats" "$tmp" "$out.blk" "$out.fmt"' EXIT
+trap 'rm -f "$stats" "$tmp" "$out.blk" "$out.fmt" "$out.one"' EXIT
 # The edits below work line by line: each settings, component and command element opens on a
 # line of its own, and so does a FirstLogonCommands block's content. A file written otherwise
 # (Atlas Manager writes its answer file on one line) is indented first: formatting adds
@@ -97,6 +102,44 @@ if [ "$addblk" = 1 ]; then
   [ "${added:-0}" = 1 ] || { warn "$(basename "$f") has an unexpected layout (no place for FirstLogon commands); serving it unchanged"; exit 1; }
   src="$out.blk"
 fi
+# A single-edition install image: an edition choice that isn't its one image becomes that image.
+# pe.cmd's is the line that writes `set "IMG_PARAM=/Name:"..."` or `/Index:N` (its name may hold
+# ^%OS_VERSION^%, 10 or 11); Setup's is a MetaData Key /IMAGE/NAME or /IMAGE/INDEX and its Value.
+ed=0
+if [ -n "$one" ]; then
+  ONE="$one" awk '
+    BEGIN { one = ENVIRON["ONE"] }
+    function named(n,   a, b) { a = n; b = n; gsub(/%OS_VERSION%/, "10", a); gsub(/%OS_VERSION%/, "11", b); return a == one || b == one }
+    function note(s) { if (!(s in said)) { said[s] = 1; printf "%s\n", s > "/dev/stderr" } }
+    match($0, /echo:set \^"IMG_PARAM=(\/Name:\^"([^^]|\^%)*\^"|\/Index:[0-9]+)\^"/) {
+      seg = substr($0, RSTART, RLENGTH); val = seg
+      sub(/^echo:set \^"IMG_PARAM=/, "", val); sub(/\^"$/, "", val); gsub(/\^/, "", val)
+      if (val ~ /^\/Index:/) keep = (val == "/Index:1")
+      else { n = substr(val, 7); gsub(/^"|"$/, "", n); keep = named(n) }
+      if (!keep) { note(val); $0 = substr($0, 1, RSTART - 1) "echo:set ^\"IMG_PARAM=/Index:1^\"" substr($0, RSTART + RLENGTH) }
+    }
+    /<MetaData[ >]/ { md = 1; nb = 0 }
+    md { b[++nb] = $0
+         if ($0 ~ /<\/MetaData>/) {
+           md = 0; key = ""; val = ""
+           for (j = 1; j <= nb; j++) {
+             if (match(b[j], /<Key>[^<]*<\/Key>/)) { key = toupper(substr(b[j], RSTART + 5, RLENGTH - 11)); kj = j }
+             if (match(b[j], /<Value>[^<]*<\/Value>/)) { val = substr(b[j], RSTART + 7, RLENGTH - 15); vj = j }
+           }
+           if ((key == "/IMAGE/NAME" && val != one) || (key == "/IMAGE/INDEX" && val != "1")) {
+             note(key " " val)
+             sub(/<Key>[^<]*<\/Key>/, "<Key>/IMAGE/INDEX</Key>", b[kj]); sub(/<Value>[^<]*<\/Value>/, "<Value>1</Value>", b[vj])
+           }
+           for (j = 1; j <= nb; j++) print b[j]
+         }
+         next }
+    { print }' "$src" > "$out.one" 2> "$stats" || { warn "could not edit $(basename "$f"); serving it unchanged"; exit 1; }
+  if [ -s "$stats" ]; then
+    ed=1; src="$out.one"
+    log "$(basename "$f") picks $(paste -sd, "$stats" | sed 's/,/, /g'), but the install image has one edition, $one: the served copy installs that one"
+  fi
+fi
+[ "$flc" = 1 ] || [ "$wp" = 1 ] || [ "$ed" = 1 ] || exit 3
 # One pass: in the windowsPE pass, insert
 # the WPBT commands before the one that writes pe.cmd's reboot line and renumber the
 # commands after them; inside <FirstLogonCommands>, shift every <Order> down by one and
@@ -158,6 +201,7 @@ fi
 xmlstarlet val -q -w "$tmp" 2>/dev/null || { warn "editing $(basename "$f") gave a file that isn't well-formed XML; serving it unchanged"; exit 1; }
 [ "$wp" = 1 ] && applied+=" wpbt"
 [ "$flc" = 1 ] && applied+=" first-logon"
+[ "$ed" = 1 ] && applied+=" edition"
 # Rewrite only on a real change, so an unchanged copy keeps its timestamp (no PXE restart).
 if cmp -s "$tmp" "$out"; then echo "unchanged$applied"
 else mv -f "$tmp" "$out" || exit 1; echo "changed$applied"; fi
