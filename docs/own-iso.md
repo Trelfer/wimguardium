@@ -62,6 +62,12 @@ Tested in a VM with Secure Boot on: a Tiny11 ISO made with Tiny11's builder inst
 
 Also tested: an [AtlasOS](https://atlasos.net/) ISO made with Atlas Manager 0.6.2 (Windows 11 Pro). It installed with Atlas's own answer file, which asks for the product key, edition, disk, region and keyboard, and copies Atlas's files from the ISO's `$OEM$` folder. The software stage ran first; Atlas's own first-logon step then signed out, the account was asked to set a password, and Atlas Manager opened at the next sign-in, ready to install Atlas.
 
+Also tested, each installed unattended with a Schneegans answer file and the software stage run to the end:
+- **Windows 11 IoT Enterprise LTSC 2024** (Microsoft's evaluation ISO). It has one edition and no App Installer, so the stage installed winget first.
+- **A UUP dump build** (26100.1, Pro), made with UUP dump's Linux converter. Its one edition is named "Windows 11 Professional".
+- **Tiny11 Core** (from Tiny11's `tiny11Coremaker.ps1`), which starts Setup directly in its WinPE. Core removes Windows' servicing, so .NET Framework 3.5 can't be turned on, and Intel Driver & Support Assistant's installer waits until the stage stops it at 45 minutes.
+- **A sysprepped image of your own** (Windows 11 Pro 26H2 with apps, generalized with `sysprep /generalize /oobe`, captured with `DISM /Capture-Image` under its own name, on Microsoft's boot files in an ISO whose 14 GB `install.wim` needs ISO 9660 level 3). The image's accounts stay as you captured them.
+
 ## Example: OSDCloud
 
 [OSDCloud](https://www.osdcloud.com) (David Segura / Recast Software) builds a WinPE that downloads Windows from Microsoft and deploys it with the OEM's driver pack, Autopilot settings and more. You don't need it to use WIMguardium, but if you deploy with OSDCloud, WIMguardium can network-boot it with Secure Boot on:
@@ -70,7 +76,7 @@ Also tested: an [AtlasOS](https://atlasos.net/) ISO made with Atlas Manager 0.6.
 2. Put `OSDCloud.iso` (from the workspace folder) in `/iso`. The menu gets *Start OSDCloud (its own deployment)*, and the log shows `OSDCloud.iso (its own OSDCloud deployment)`.
 3. Network-boot a device and pick that entry (or set `PREFERRED_ISO=OSDCloud`): OSDCloud starts as it does from a USB stick.
 
-Tested in a VM with Secure Boot on (2011 and 2023 certificates), last on 2026-12-31: an OSDCloud 26.12.14.1 zero-touch ISO network-booted from the boot menu, downloaded Windows 11 26H2 Pro from Microsoft, applied it, and the device started Windows setup (OOBE) from its own disk.
+Tested in a VM with Secure Boot on (2011 and 2023 certificates), last on 2026-12-31: an OSDCloud 26.12.14.1 zero-touch ISO network-booted from the boot menu, downloaded Windows 11 26H2 Pro from Microsoft, applied it, and the device started Windows setup (OOBE) from its own disk. A boot ISO from [OSDCloudBoot](https://www.powershellgallery.com/packages/OSDCloudBoot) 26.12.29.1 (the newer builder for OSDCloud's WinPE, Windows ADK base) network-booted to OSDCloud's deployment window the same way.
 
 Good to know:
 - **Only the WinPE is served.** Content kept *beside* WinPE on OSDCloud media (`OSDCloud\OS`, `OSDCloud\DriverPacks` and the like on a USB stick) isn't reachable over the network, so WinPE needs internet access and downloads Windows and driver packs from their sources. Settings that `Edit-OSDCloudWinPE` puts *inside* WinPE (the workspace's `Config` folder, e.g. Autopilot profiles) work as usual.
