@@ -30,7 +30,7 @@ Audio, cameras (and so Windows Hello), graphics, and sometimes touchpad or newer
    **When a companion app overlaps a driver tool.** With `CONSUMER_APPS=true`, a board/vendor or chip tool whose job the brand's companion app already covers is **skipped in its favour**, so the two don't both install: **ASUS DriverHub** gives way to **ASUS Armoury Crate**, **MSI Live Update** to **MSI Center**, and the **NVIDIA display driver** to the **NVIDIA App**. The business update CLIs (Dell/HP/Lenovo) are never skipped — they update unattended, which the companion apps don't.
 
 **Where tools come from**, tried in this order for each tool:
-1. **winget** (community repository; installed for all users).
+1. **winget** (community repository; installed for all users). Editions without App Installer (Windows' package for winget), such as LTSC, get winget installed with [Microsoft's documented steps](https://learn.microsoft.com/windows/package-manager/winget/#install-winget-on-windows-sandbox) (the `Microsoft.WinGet.Client` module's `Repair-WinGetPackageManager`). If that fails too, every item goes straight to its other sources.
 2. **Microsoft Store**:
    - Installer-based Store apps run their current installer from the Store's own manifest.
    - MSIX apps are downloaded straight from Microsoft's Store delivery service and **provisioned for all users**. The service's download links are signed and expire, so when one stops partway (a slow connection can outlive it), the stage asks the Store for fresh links and continues from where it stopped, up to 4 tries.
